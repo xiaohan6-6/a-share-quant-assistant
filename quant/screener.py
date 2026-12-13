@@ -28,6 +28,42 @@ HEADERS = {
     )
 }
 
+# Built-in liquid, profitable <=15 RMB A-share backup pool if full-market list API is blocked by VPN/proxy
+LOW_PRICE_BACKUP_POOL: List[Dict[str, Any]] = [
+    {"symbol": "600930", "name": "华电新能", "sector": "电力"},
+    {"symbol": "600642", "name": "申能股份", "sector": "电力"},
+    {"symbol": "600256", "name": "广汇能源", "sector": "油气能源"},
+    {"symbol": "300015", "name": "爱尔眼科", "sector": "医疗服务"},
+    {"symbol": "601398", "name": "工商银行", "sector": "国有银行"},
+    {"symbol": "601288", "name": "农业银行", "sector": "国有银行"},
+    {"symbol": "601988", "name": "中国银行", "sector": "国有银行"},
+    {"symbol": "600028", "name": "中国石化", "sector": "石油石化"},
+    {"symbol": "601857", "name": "中国石油", "sector": "石油石化"},
+    {"symbol": "600050", "name": "中国联通", "sector": "通信运营"},
+    {"symbol": "601668", "name": "中国建筑", "sector": "基建央企"},
+    {"symbol": "601390", "name": "中国中铁", "sector": "基建央企"},
+    {"symbol": "600019", "name": "宝钢股份", "sector": "钢铁龙头"},
+    {"symbol": "000001", "name": "平安银行", "sector": "股份银行"},
+    {"symbol": "000725", "name": "京东方A", "sector": "面板科技"},
+    {"symbol": "002027", "name": "分众传媒", "sector": "传媒龙头"},
+    {"symbol": "600011", "name": "华能国际", "sector": "电力"},
+    {"symbol": "601985", "name": "中国核电", "sector": "核电能源"},
+]
+
+
+def _get_json_resilient(url: str, params: Dict[str, Any], timeout: float = 8.0) -> Dict[str, Any]:
+    """Fetch JSON trying default network first, then direct no-proxy fallback if overseas VPN blocks CN API."""
+    for proxies in (None, {"http": "", "https": ""}):
+        try:
+            resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout, proxies=proxies)
+            resp.raise_for_status()
+            data = resp.json()
+            if data and data.get("data"):
+                return data
+        except Exception:
+            continue
+    return {}
+
 
 def fetch_hot_sectors(top_n: int = 10, timeout: float = 8.0) -> List[Dict[str, Any]]:
     """Fetch top-performing A-share industry sectors by gain & main-force inflow."""
@@ -43,11 +79,9 @@ def fetch_hot_sectors(top_n: int = 10, timeout: float = 8.0) -> List[Dict[str, A
         "fs": "m:90+t:2+f:!50",
         "fields": "f2,f3,f12,f14,f62,f128,f140",
     }
-    try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
-        resp.raise_for_status()
-        diffs = ((resp.json() or {}).get("data") or {}).get("diff") or []
-    except Exception:
+    payload = _get_json_resilient(url, params, timeout=timeout)
+    diffs = ((payload or {}).get("data") or {}).get("diff") or []
+    if not diffs:
         return []
 
     sectors: List[Dict[str, Any]] = []
@@ -93,14 +127,10 @@ def fetch_liquid_a_shares(limit: int = 260, timeout: float = 10.0) -> Tuple[int,
             "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
             "fields": "f2,f3,f6,f9,f12,f14,f20,f23,f100",
         }
-        try:
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json().get("data") or {}
-            total_market = max(total_market, int(data.get("total") or 0))
-            diffs = data.get("diff") or []
-        except Exception:
-            break
+        payload = _get_json_resilient(url, params, timeout=timeout)
+        data = (payload or {}).get("data") or {}
+        total_market = max(total_market, int(data.get("total") or 0))
+        diffs = data.get("diff") or []
         if not diffs:
             break
 
@@ -144,6 +174,7 @@ def _evaluate_candidate_full(
     start_str: str,
     end_str: str,
     source: str,
+    max_price: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     """Run deep K-line technical scoring + official announcement/news catalyst check on one stock."""
     sym = item["symbol"]
@@ -153,6 +184,8 @@ def _evaluate_candidate_full(
         return None
 
     tech = _score_single_asset(sym, df)
+    if max_price > 0 and tech["close"] > max_price:
+        return None
     cat = analyze_stock_catalysts(sym, stock_name=item.get("name") or tech["name"], include_news=True)
 
     in_hot_sector = item.get("sector", "") in hot_sector_names
@@ -282,20 +315,26 @@ def scan_market_opportunities(
     filtered.sort(key=lambda x: x["_pre"], reverse=True)
     finalists = filtered[:18]
 
-    # Offline fallback to default 20-leader pool if live screener unavailable
+    # Offline/proxy fallback: pick appropriate price-respecting backup pool
     used_mode = "live_full_market"
     if not finalists:
-        used_mode = "core_pool_fallback"
-        finalists = [
-            {"symbol": x.symbol, "name": x.name, "sector": x.category, "pe": 20.0, "mcap_yi": 500.0, "amount_yi": 10.0, "pct_chg": 0.0}
-            for x in DEFAULT_STOCK_POOL[:12]
-        ]
+        used_mode = "low_price_backup_pool" if (max_price > 0 and max_price <= 20.0) else "core_pool_fallback"
+        if max_price > 0 and max_price <= 20.0:
+            finalists = [
+                {**x, "pe": 0.0, "mcap_yi": 0.0, "amount_yi": 0.0, "pct_chg": 0.0}
+                for x in LOW_PRICE_BACKUP_POOL
+            ]
+        else:
+            finalists = [
+                {"symbol": x.symbol, "name": x.name, "sector": x.category, "pe": 0.0, "mcap_yi": 0.0, "amount_yi": 0.0, "pct_chg": 0.0}
+                for x in DEFAULT_STOCK_POOL[:12]
+            ]
 
     # Stage 2 & 3: Concurrent deep K-line + Official Announcement / News verification
     evaluated: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = [
-            pool.submit(_evaluate_candidate_full, item, hot_sector_names, start_str, end_str, source)
+            pool.submit(_evaluate_candidate_full, item, hot_sector_names, start_str, end_str, source, max_price)
             for item in finalists
         ]
         for f in as_completed(futs):
