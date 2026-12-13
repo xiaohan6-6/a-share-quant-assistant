@@ -87,6 +87,12 @@ def is_etf_symbol(symbol: str) -> bool:
     return code.startswith(("51", "56", "58", "15", "16"))
 
 
+def is_main_board_stock(symbol: str) -> bool:
+    """Return True ONLY for regular SSE/SZSE Main Board stocks (no ChiNext/STAR/BSE permission needed)."""
+    code = normalize_symbol(symbol)
+    return code.startswith(("600", "601", "603", "605", "000", "001", "002", "003"))
+
+
 def get_price_limit_pct(symbol: str, name: str = "") -> float:
     """Return daily A-share price limit ratio (0.10, 0.20, 0.30, or 0.05 for ST)."""
     code = normalize_symbol(symbol)

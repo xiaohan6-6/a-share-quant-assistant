@@ -17,7 +17,7 @@ import requests
 
 from quant.catalysts import analyze_stock_catalysts
 from quant.data.providers import MarketDataService
-from quant.data.universe import DEFAULT_STOCK_POOL, get_asset_meta, normalize_symbol
+from quant.data.universe import DEFAULT_STOCK_POOL, get_asset_meta, is_main_board_stock, normalize_symbol
 from quant.decision import _score_single_asset
 from quant.paper_trade import PaperTradingAccount
 
@@ -28,12 +28,12 @@ HEADERS = {
     )
 }
 
-# Built-in liquid, profitable <=15 RMB A-share backup pool if full-market list API is blocked by VPN/proxy
+# Built-in liquid, profitable <=15 RMB Main-Board-only A-share backup pool (60/00 only, no 300/688/BSE)
 LOW_PRICE_BACKUP_POOL: List[Dict[str, Any]] = [
     {"symbol": "600930", "name": "华电新能", "sector": "电力"},
     {"symbol": "600642", "name": "申能股份", "sector": "电力"},
     {"symbol": "600256", "name": "广汇能源", "sector": "油气能源"},
-    {"symbol": "300015", "name": "爱尔眼科", "sector": "医疗服务"},
+    {"symbol": "601006", "name": "大秦铁路", "sector": "铁路高息"},
     {"symbol": "601398", "name": "工商银行", "sector": "国有银行"},
     {"symbol": "601288", "name": "农业银行", "sector": "国有银行"},
     {"symbol": "601988", "name": "中国银行", "sector": "国有银行"},
@@ -106,14 +106,20 @@ def fetch_hot_sectors(top_n: int = 10, timeout: float = 8.0) -> List[Dict[str, A
     return sectors[:top_n]
 
 
-def fetch_liquid_a_shares(limit: int = 260, timeout: float = 10.0) -> Tuple[int, List[Dict[str, Any]]]:
-    """Fetch top liquid A-share stocks across SSE/SZSE sorted by daily turnover (paginated)."""
+def fetch_liquid_a_shares(
+    limit: int = 260,
+    main_board_only: bool = True,
+    timeout: float = 10.0,
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Fetch top liquid A-share stocks sorted by daily turnover (paginated)."""
     url = "https://push2.eastmoney.com/api/qt/clist/get"
     page_size = 100
     pages = max(1, (limit + page_size - 1) // page_size)
     total_market = 0
     rows: List[Dict[str, Any]] = []
     seen = set()
+    # m:0+t:6 = SZ Main Board, m:1+t:2 = SH Main Board (excludes ChiNext t:80 and STAR t:23)
+    fs_filter = "m:0+t:6,m:1+t:2" if main_board_only else "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
 
     for pn in range(1, pages + 1):
         params = {
@@ -124,7 +130,7 @@ def fetch_liquid_a_shares(limit: int = 260, timeout: float = 10.0) -> Tuple[int,
             "fltt": 2,
             "invt": 2,
             "fid": "f6",  # sorted by daily trading amount
-            "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+            "fs": fs_filter,
             "fields": "f2,f3,f6,f9,f12,f14,f20,f23,f100",
         }
         payload = _get_json_resilient(url, params, timeout=timeout)
@@ -175,9 +181,12 @@ def _evaluate_candidate_full(
     end_str: str,
     source: str,
     max_price: float = 0.0,
+    main_board_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Run deep K-line technical scoring + official announcement/news catalyst check on one stock."""
     sym = item["symbol"]
+    if main_board_only and not is_main_board_stock(sym):
+        return None
     svc = MarketDataService()
     df, src = svc.get_history(sym, start_date=start_str, end_date=end_str, source=source)
     if df.empty or len(df) < 35:
@@ -262,10 +271,11 @@ def scan_market_opportunities(
     min_amount_yi: float = 1.5,
     max_pe: float = 90.0,
     max_price: float = 15.0,
+    main_board_only: bool = True,
     source: str = "auto",
     account: Optional[PaperTradingAccount] = None,
 ) -> Dict[str, Any]:
-    """Run full A-share landmine-filtered screening (with price cap) + holding comparison."""
+    """Run full A-share landmine-filtered screening (Main Board + price cap) + holding comparison."""
     acct = account or PaperTradingAccount()
     end_str = datetime.now().strftime("%Y-%m-%d")
     start_str = (datetime.now() - timedelta(days=200)).strftime("%Y-%m-%d")
@@ -273,13 +283,16 @@ def scan_market_opportunities(
     hot_sectors = fetch_hot_sectors(top_n=8)
     hot_sector_names = {s["name"] for s in hot_sectors[:6]}
 
-    # Fetch top 400 liquid stocks so <=15 RMB stocks have rich institutional coverage
-    total_market, raw_stocks = fetch_liquid_a_shares(limit=400) if source != "demo" else (0, [])
+    # Fetch top 400 liquid stocks so <=15 RMB Main-Board stocks have rich institutional coverage
+    total_market, raw_stocks = (
+        fetch_liquid_a_shares(limit=400, main_board_only=main_board_only) if source != "demo" else (0, [])
+    )
 
-    # Stage 1: Hard Fundamental, Price Cap & Liquidity Landmine Exclusion
+    # Stage 1: Hard Fundamental, Board Permission, Price Cap & Liquidity Landmine Exclusion
     filtered: List[Dict[str, Any]] = []
     rejected_counts = {
         "st_new": 0,
+        "non_main_board": 0,
         "loss_or_bubble": 0,
         "small_or_illiquid": 0,
         "over_price": 0,
@@ -290,6 +303,9 @@ def scan_market_opportunities(
         nm = r["name"].upper()
         if any(tag in nm for tag in ("ST", "退")) or nm.startswith(("N", "C")):
             rejected_counts["st_new"] += 1
+            continue
+        if main_board_only and not is_main_board_stock(r["symbol"]):
+            rejected_counts["non_main_board"] += 1
             continue
         if max_price > 0 and r["price"] > max_price:
             rejected_counts["over_price"] += 1
@@ -334,7 +350,9 @@ def scan_market_opportunities(
     evaluated: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futs = [
-            pool.submit(_evaluate_candidate_full, item, hot_sector_names, start_str, end_str, source, max_price)
+            pool.submit(
+                _evaluate_candidate_full, item, hot_sector_names, start_str, end_str, source, max_price, main_board_only
+            )
             for item in finalists
         ]
         for f in as_completed(futs):
@@ -379,14 +397,15 @@ def scan_market_opportunities(
             user_evals.append(ev)
 
     if top_picks:
-        price_note = f"（股价≤{max_price:.0f}元）" if max_price > 0 else ""
+        board_note = "沪深主板·" if main_board_only else ""
+        price_note = f"≤{max_price:.0f}元" if max_price > 0 else ""
         market_verdict = (
-            f"全市场扫描完成（覆盖 {total_market or len(finalists)} 只 A 股{price_note}，深度复核 {len(evaluated)} 只）："
-            f"精选出 {len(top_picks)} 只【15元内 + 业绩盈利 + 流动性好 + 多头趋势 + 无重大利空】的优质强股！"
+            f"全市场扫描完成（覆盖 {total_market or len(finalists)} 只 A 股，{board_note}{price_note}，深度复核 {len(evaluated)} 只）："
+            f"精选出 {len(top_picks)} 只【{board_note}{price_note} + 盈利健康 + 流动性好 + 多头趋势 + 无重大利空】的优质强股！"
         )
     else:
         market_verdict = (
-            f"宁缺毋滥警示：经全市场排雷与趋势+公告复核（股价≤{max_price:.0f}元），今日暂无完全达标的高胜率好股，建议空仓观望或切换国债ETF(511010)防守！"
+            f"宁缺毋滥警示：经沪深主板排雷与趋势+公告复核（股价≤{max_price:.0f}元），今日暂无完全达标的高胜率好股，建议空仓观望或切换国债ETF(511010)防守！"
         )
 
     return {

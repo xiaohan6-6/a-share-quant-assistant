@@ -230,6 +230,7 @@ def create_app() -> Flask:
                 min_amount_yi=float(payload.get("min_amount_yi", 1.5)),
                 max_pe=float(payload.get("max_pe", 90.0)),
                 max_price=float(payload.get("max_price", 15.0)),
+                main_board_only=bool(payload.get("main_board_only", True)),
                 source=str(payload.get("source", "auto")),
             )
             return jsonify({"ok": True, "data": report})
