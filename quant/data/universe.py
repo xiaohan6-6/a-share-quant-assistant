@@ -51,6 +51,23 @@ DEFAULT_STOCK_POOL: List[AssetMeta] = [
 
 EXTRA_KNOWN_ASSETS: List[AssetMeta] = [
     AssetMeta("600654", "中安科", "stock", "安保智造", "SH"),
+    AssetMeta("600930", "华电新能", "stock", "电力", "SH"),
+    AssetMeta("600642", "申能股份", "stock", "电力", "SH"),
+    AssetMeta("600256", "广汇能源", "stock", "油气能源", "SH"),
+    AssetMeta("601006", "大秦铁路", "stock", "铁路高息", "SH"),
+    AssetMeta("601398", "工商银行", "stock", "国有银行", "SH"),
+    AssetMeta("601288", "农业银行", "stock", "国有银行", "SH"),
+    AssetMeta("601988", "中国银行", "stock", "国有银行", "SH"),
+    AssetMeta("600028", "中国石化", "stock", "石油石化", "SH"),
+    AssetMeta("600050", "中国联通", "stock", "通信运营", "SH"),
+    AssetMeta("601668", "中国建筑", "stock", "基建央企", "SH"),
+    AssetMeta("601390", "中国中铁", "stock", "基建央企", "SH"),
+    AssetMeta("600019", "宝钢股份", "stock", "钢铁龙头", "SH"),
+    AssetMeta("000001", "平安银行", "stock", "股份银行", "SZ"),
+    AssetMeta("000725", "京东方A", "stock", "面板科技", "SZ"),
+    AssetMeta("002027", "分众传媒", "stock", "传媒龙头", "SZ"),
+    AssetMeta("600011", "华能国际", "stock", "电力", "SH"),
+    AssetMeta("601985", "中国核电", "stock", "核电能源", "SH"),
 ]
 
 ASSET_REGISTRY: Dict[str, AssetMeta] = {
