@@ -1,5 +1,6 @@
 # Sensitive local databases (contain email auth codes & personal holdings)
 /data/
+/.cloud_state/
 *.db
 *.sqlite
 *.sqlite3

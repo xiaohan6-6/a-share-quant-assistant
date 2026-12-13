@@ -1,7 +1,11 @@
-"""Cloud scheduled job runner for GitHub Actions (09:05 premarket / 14:40 tail / 15:15 postmarket).
+"""Cloud scheduled job runner for GitHub Actions (09:05 premarket / 5-min intraday / 15:15 postmarket).
 
-Reads holdings/watchlist from cloud_portfolio.json and email credentials strictly from
-environment variables (GitHub Secrets) so zero secrets are ever stored in source code.
+Seamless PC-Priority Failover:
+- During intraday 5-min checks, inspects PC_HEARTBEAT (set by local PC monitor every 3 min).
+- If PC_HEARTBEAT was updated within the last 6 minutes, local 15s PC monitor has priority
+  and GitHub stays silent to prevent duplicate alerts.
+- When PC is off or monitor is closed, GitHub automatically takes over every 5 minutes
+  with persistent 45-minute cooldown deduplication (.cloud_state/cooldowns.json).
 """
 
 import argparse
@@ -10,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 
 from quant.monitor import IntradayMonitorService
 from quant.notifier import MonitorStore, dispatch_notification
@@ -17,6 +22,8 @@ from quant.paper_trade import PaperTradingAccount
 from quant.screener import scan_market_opportunities
 
 BJ_TZ = timezone(timedelta(hours=8))
+STATE_FILE = Path(__file__).resolve().parent / ".cloud_state" / "cooldowns.json"
+PC_HEARTBEAT_TTL_SECONDS = 360  # 6 minutes
 
 
 def load_cloud_config() -> dict:
@@ -24,6 +31,39 @@ def load_cloud_config() -> dict:
     if cfg_path.exists():
         return json.loads(cfg_path.read_text(encoding="utf-8"))
     return {"watchlist": ["600654"], "cash": 5000.0, "max_price": 15.0, "risk_style": "balanced", "positions": []}
+
+
+def is_local_pc_active() -> tuple[bool, int]:
+    """Return (pc_is_active, age_seconds) from GitHub PC_HEARTBEAT variable."""
+    raw = os.environ.get("PC_HEARTBEAT", "").strip()
+    if not raw or not raw.isdigit():
+        return False, -1
+    age = int(time.time()) - int(raw)
+    return (0 <= age <= PC_HEARTBEAT_TTL_SECONDS), age
+
+
+def load_cooldowns(today_str: str) -> dict[str, datetime]:
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if data.get("date") != today_str:
+            return {}
+        out: dict[str, datetime] = {}
+        for k, ts in (data.get("sent") or {}).items():
+            out[k] = datetime.fromisoformat(ts)
+        return out
+    except Exception:
+        return {}
+
+
+def save_cooldowns(today_str: str, sent_map: dict[str, datetime]) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "date": today_str,
+        "sent": {k: v.isoformat() for k, v in sent_map.items()},
+    }
+    STATE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def build_temp_services(cfg: dict, db_path: Path):
@@ -48,6 +88,9 @@ def build_temp_services(cfg: dict, db_path: Path):
             "enable_desktop_sound": False,
             "actionable_only": True,
             "only_trading_hours": False,
+            "enable_premarket_push": False,
+            "enable_postmarket_push": False,
+            "cooldown_minutes": 45,
             "risk_style": cfg.get("risk_style", "balanced"),
         }
     )
@@ -56,12 +99,14 @@ def build_temp_services(cfg: dict, db_path: Path):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="GitHub Actions 云端定时量化推送任务")
-    parser.add_argument("task", choices=["premarket", "tail", "postmarket"])
+    parser.add_argument("task", choices=["premarket", "intraday", "tail", "postmarket"])
     parser.add_argument("--dry-run", action="store_true", help="仅打印不发邮件")
+    parser.add_argument("--ignore-heartbeat", action="store_true", help="忽略本机在线状态强制云端巡检")
     args = parser.parse_args()
 
     cfg = load_cloud_config()
     now_bj = datetime.now(BJ_TZ).replace(tzinfo=None)
+    today_str = now_bj.strftime("%Y-%m-%d")
     max_price = float(cfg.get("max_price", 15.0))
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -76,18 +121,32 @@ def main() -> None:
             print(plan["content"])
             print("PUSH:", plan.get("pushed"))
 
-        elif args.task == "tail":
-            # Force Beijing 14:45 window context so tail confirmation rules fire accurately
-            tail_dt = now_bj.replace(hour=14, minute=45, second=0)
-            snap = mon.run_once(force_push=False, now=tail_dt)
-            print("=== TAIL CHECK ===")
+        elif args.task in ("intraday", "tail"):
+            if not args.ignore_heartbeat:
+                pc_active, age = is_local_pc_active()
+                if pc_active:
+                    print(f"=== CLOUD YIELD TO LOCAL PC (PC heartbeat {age}s ago <= {PC_HEARTBEAT_TTL_SECONDS}s) ===")
+                    return
+
+            mon._last_sent = load_cooldowns(today_str)
+            check_dt = now_bj.replace(hour=14, minute=45, second=0) if args.task == "tail" else now_bj
+            if args.dry_run:
+                store.save_settings({"qq_email": "", "qq_auth_code": "", "webhook_url": ""})
+            snap = mon.run_once(force_push=False, now=check_dt)
+            save_cooldowns(today_str, mon._last_sent)
+
+            print(f"=== CLOUD {args.task.upper()} ({now_bj.strftime('%H:%M:%S')} BJ) ===")
             print("Market:", snap["market_mood"], "| Pushed:", len(snap["pushed_now"]))
+            for st in snap["stocks"]:
+                print(
+                    f"  {st['name']}({st['symbol']}): {st['price']:.2f} ({st['pct_chg']:+.2f}%) | "
+                    f"stop={st['stop_loss']:.2f} tp={st['take_profit']:.2f} [{st['status_badge']}]"
+                )
             for p in snap["pushed_now"]:
                 print("  PUSHED:", p["title"], "->", p["channels"])
 
         elif args.task == "postmarket":
             rev = mon.generate_postmarket_review(push=False, now=now_bj)
-            # Also attach concise Top 3 <= max_price picks from full A-share screener
             scr = scan_market_opportunities(top_n=3, max_price=max_price, source="live", account=acct)
             extra_lines = []
             if scr["top_picks"]:

@@ -10,7 +10,10 @@ Design principles:
 """
 
 from datetime import datetime, time as dtime, timedelta
+import shutil
+import subprocess
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -72,9 +75,41 @@ class IntradayMonitorService:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_sent: Dict[str, datetime] = {}
+        self._last_heartbeat_ts: float = 0.0
         self._anchors_cache: Dict[str, Tuple[str, Dict[str, float]]] = {}
         self._catalyst_cache: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         self._latest_snapshot: Optional[Dict[str, Any]] = None
+
+    def _ping_pc_heartbeat_async(self) -> None:
+        """Silently update GitHub PC_HEARTBEAT variable every 3 minutes so cloud yields to local PC."""
+        now_ts = time.time()
+        if now_ts - self._last_heartbeat_ts < 180.0:
+            return
+        if not shutil.which("gh"):
+            return
+        self._last_heartbeat_ts = now_ts
+
+        def _worker(ts_str: str) -> None:
+            try:
+                subprocess.run(
+                    [
+                        "gh",
+                        "variable",
+                        "set",
+                        "PC_HEARTBEAT",
+                        "--body",
+                        ts_str,
+                        "-R",
+                        "xiaohan6-6/a-share-quant-assistant",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, args=(str(int(now_ts)),), daemon=True).start()
 
     @property
     def is_running(self) -> bool:
@@ -573,6 +608,10 @@ class IntradayMonitorService:
         }
         if live_price_updates and mock_quotes is None:
             self.account.mark_to_market(live_price_updates)
+
+        # Signal to GitHub Actions that local 15s PC monitor is actively running
+        if mock_quotes is None and in_session:
+            self._ping_pc_heartbeat_async()
 
         # Build index panel
         indices_view: List[Dict[str, Any]] = []
