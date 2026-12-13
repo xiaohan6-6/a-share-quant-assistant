@@ -1,0 +1,55 @@
+name: Daily A-Share Quant Alerts
+
+on:
+  schedule:
+    # Mon-Fri 09:05 Beijing Time (01:05 UTC) -> Pre-market strategy
+    - cron: "5 1 * * 1-5"
+    # Mon-Fri 14:40 Beijing Time (06:40 UTC) -> Tail confirmation check (actionable only)
+    - cron: "40 6 * * 1-5"
+    # Mon-Fri 15:15 Beijing Time (07:15 UTC) -> Post-market review + <=15 RMB top picks
+    - cron: "15 7 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "手动选择立即执行的任务"
+        required: true
+        default: "premarket"
+        type: choice
+        options:
+          - premarket
+          - tail
+          - postmarket
+
+jobs:
+  run-quant-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run scheduled quant job
+        env:
+          QQ_EMAIL: ${{ secrets.QQ_EMAIL }}
+          QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TASK="${{ github.event.inputs.task }}"
+          elif [ "${{ github.event.schedule }}" = "5 1 * * 1-5" ]; then
+            TASK="premarket"
+          elif [ "${{ github.event.schedule }}" = "40 6 * * 1-5" ]; then
+            TASK="tail"
+          else
+            TASK="postmarket"
+          fi
+          echo "Executing cloud quant task: $TASK"
+          python cloud_job.py "$TASK"
