@@ -1,0 +1,14 @@
+# Sensitive local databases (contain email auth codes & personal holdings)
+/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python caches & environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.DS_Store
+Thumbs.db
