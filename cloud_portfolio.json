@@ -1,13 +1,13 @@
 {
   "watchlist": ["600654"],
-  "cash": 5000,
+  "cash": 5.0,
   "max_price": 15.0,
   "risk_style": "balanced",
   "positions": [
     {
       "symbol": "600654",
-      "shares": 200,
-      "avg_cost": 2.91
+      "shares": 100,
+      "avg_cost": 3.05
     }
   ]
 }
