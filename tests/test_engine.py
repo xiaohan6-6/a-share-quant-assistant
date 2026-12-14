@@ -373,11 +373,13 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
             source="demo",
             refresh=False,
             anchor_date="2026-12-14",
-            now=datetime(2026, 12, 14, 9, 3),
+            now=datetime(2026, 12, 14, 14, 35),
         )
-        self.assertEqual(len(rep["rankings"]), 5)
+        self.assertEqual(len(rep["rankings"]), 11)
         self.assertTrue(rep["is_rebalance_day"])
-        self.assertTrue(("基金" in rep["title"]) and ("C" in rep["content"]))
+        self.assertIn("基金", rep["title"])
+        self.assertIn("操作提醒", rep["content"])
+        self.assertIn("满7天", rep["content"])
 
         # In etf_rotation mode with no held positions, intraday monitor must stay silent (no tail_buy/trend_forecast spam)
         with tempfile.TemporaryDirectory() as tmpdir:

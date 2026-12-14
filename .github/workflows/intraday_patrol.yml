@@ -1,89 +1,28 @@
-name: Intraday 5-Min Cloud Patrol
+name: Manual Intraday Check (Paused for Fund-Only Mode)
 
 on:
-  schedule:
-    # Pure standard POSIX cron every 5 min during Beijing 09:00-11:55 and 13:00-14:55 (UTC 01-03, 05-06)
-    - cron: "*/5 1,2,3,5,6 * * 1-5"
   workflow_dispatch:
 
-concurrency:
-  group: quant-intraday-patrol
-  cancel-in-progress: false
-
 jobs:
-  intraday-check:
+  manual-check:
     runs-on: ubuntu-latest
     steps:
-      - name: Fast-skip outside exact trading session or when local PC monitor is active
-        id: gate
-        env:
-          PC_HEARTBEAT: ${{ vars.PC_HEARTBEAT }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Check exact Beijing trading hours: 09:25-11:32 or 13:00-15:00 (force base-10)
-          BJ_HM=$((10#$(TZ="Asia/Shanghai" date +%H%M)))
-          IN_SESSION=false
-          if [ "$BJ_HM" -ge 925 ] && [ "$BJ_HM" -le 1132 ]; then
-            IN_SESSION=true
-          elif [ "$BJ_HM" -ge 1300 ] && [ "$BJ_HM" -le 1500 ]; then
-            IN_SESSION=true
-          fi
-          if [ "$IN_SESSION" != "true" ]; then
-            echo "Beijing time ${BJ_HM} outside exact trading session -> fast-skip!"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ -n "$PC_HEARTBEAT" ]; then
-            NOW=$(date +%s)
-            AGE=$((NOW - PC_HEARTBEAT))
-            if [ "$AGE" -ge 0 ] && [ "$AGE" -le 360 ]; then
-              echo "Local PC monitor active (${AGE}s ago) -> yielding to local PC!"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
-        if: steps.gate.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Setup Python (with pip cache)
-        if: steps.gate.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
 
       - name: Install dependencies
-        if: steps.gate.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
-      - name: Restore daily alert cooldown state
-        if: steps.gate.outputs.skip != 'true'
-        uses: actions/cache@v4
-        with:
-          path: .cloud_state
-          key: quant-cooldown-${{ github.run_id }}
-          restore-keys: |
-            quant-cooldown-
-
-      - name: Run cloud intraday patrol
-        if: steps.gate.outputs.skip != 'true'
+      - name: Run manual fund check
         env:
           QQ_EMAIL: ${{ secrets.QQ_EMAIL }}
           QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-          PC_HEARTBEAT: ${{ vars.PC_HEARTBEAT }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python cloud_job.py intraday --ignore-heartbeat --ignore-hours
-          else
-            python cloud_job.py intraday
-          fi
+        run: python cloud_job.py afternoon_fund --ignore-hours

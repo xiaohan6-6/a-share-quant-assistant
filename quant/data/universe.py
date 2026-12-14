@@ -34,6 +34,21 @@ ZERO_THRESHOLD_ETF_POOL: List[AssetMeta] = [
     AssetMeta("513100", "纳指ETF", "etf", "海外科技", "SH"),
 ]
 
+# 11 大核心行业+防御全赛道池（对应 0申购、满7天0赎回的场外 C 类 ETF 联接基金，专治小资金短波段）
+SECTOR_FUND_POOL: List[AssetMeta] = [
+    AssetMeta("512480", "半导体ETF", "etf", "科技芯片", "SH"),
+    AssetMeta("515880", "通信ETF", "etf", "AI算力通信", "SH"),
+    AssetMeta("159928", "消费ETF", "etf", "大消费", "SZ"),
+    AssetMeta("512010", "医药ETF", "etf", "医药医疗", "SH"),
+    AssetMeta("512660", "军工ETF", "etf", "国防军工", "SH"),
+    AssetMeta("512400", "有色金属ETF", "etf", "有色金属", "SH"),
+    AssetMeta("516160", "新能源ETF", "etf", "新能源", "SH"),
+    AssetMeta("512880", "证券ETF", "etf", "券商金融", "SH"),
+    AssetMeta("510880", "红利ETF", "etf", "红利防御", "SH"),
+    AssetMeta("518880", "黄金ETF", "etf", "黄金避险", "SH"),
+    AssetMeta("513100", "纳指ETF", "etf", "海外科技", "SH"),
+]
+
 # 精选高流动性代表性 A 股核心行业龙头池（覆盖消费/金融/科技/新能源/医药/高股息/资源/制造）
 DEFAULT_STOCK_POOL: List[AssetMeta] = [
     AssetMeta("600519", "贵州茅台", "stock", "白酒消费", "SH"),
@@ -80,7 +95,8 @@ EXTRA_KNOWN_ASSETS: List[AssetMeta] = [
 ]
 
 ASSET_REGISTRY: Dict[str, AssetMeta] = {
-    item.symbol: item for item in (DEFAULT_ETF_POOL + DEFAULT_STOCK_POOL + EXTRA_KNOWN_ASSETS)
+    item.symbol: item
+    for item in (DEFAULT_ETF_POOL + SECTOR_FUND_POOL + DEFAULT_STOCK_POOL + EXTRA_KNOWN_ASSETS)
 }
 
 

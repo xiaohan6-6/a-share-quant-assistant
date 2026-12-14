@@ -1,11 +1,14 @@
-"""Cloud scheduled job runner for GitHub Actions (09:05 premarket / 5-min intraday / 15:15 postmarket).
+"""Cloud scheduled job runner for GitHub Actions.
 
-Seamless PC-Priority Failover:
-- During intraday 5-min checks, inspects PC_HEARTBEAT (set by local PC monitor every 3 min).
-- If PC_HEARTBEAT was updated within the last 6 minutes, local 15s PC monitor has priority
-  and GitHub stays silent to prevent duplicate alerts.
-- When PC is off or monitor is closed, GitHub automatically takes over every 5 minutes
-  with persistent 45-minute cooldown deduplication (.cloud_state/cooldowns.json).
+Primary mode (`sector_fund_rotation`):
+- Runs once every trading afternoon at ~14:30-14:38 BJ (`afternoon_fund`), right before
+  Alipay / Tiantian Fund's 15:00 NAV cutoff.
+- Automatically detects Chinese weekday public holidays via live SSE index quote date
+  and skips silently when A-shares are closed.
+- Sends ONE crisp mobile-HTML daily fund report showing:
+  1. Funds to sell today (with 7-calendar-day 0% redemption fee protection).
+  2. New funds to buy today (11-sector anti-trap top-2 rotation for <=2000 RMB).
+  3. Live Top-5 hot sector snapshot.
 """
 
 import argparse
@@ -31,7 +34,20 @@ def load_cloud_config() -> dict:
     cfg_path = Path(__file__).resolve().parent / "cloud_portfolio.json"
     if cfg_path.exists():
         return json.loads(cfg_path.read_text(encoding="utf-8"))
-    return {"watchlist": ["600654"], "cash": 5000.0, "max_price": 15.0, "risk_style": "balanced", "positions": []}
+    return {
+        "mode": "sector_fund_rotation",
+        "budget": 2000.0,
+        "top_k": 2,
+        "rebalance_days": 7,
+        "rebalance_anchor": "2026-12-14",
+        "anti_trap": True,
+        "watchlist": [],
+        "fund_holdings": [],
+        "cash": 2000.0,
+        "max_price": 15.0,
+        "risk_style": "balanced",
+        "positions": [],
+    }
 
 
 def is_local_pc_active() -> tuple[bool, int]:
@@ -68,8 +84,8 @@ def save_cooldowns(today_str: str, sent_map: dict[str, datetime]) -> None:
 
 
 def build_temp_services(cfg: dict, db_path: Path):
-    acct = PaperTradingAccount(db_path=db_path, initial_capital=float(cfg.get("cash", 5000.0)))
-    acct.set_cash(float(cfg.get("cash", 5000.0)))
+    acct = PaperTradingAccount(db_path=db_path, initial_capital=float(cfg.get("cash", 2000.0)))
+    acct.set_cash(float(cfg.get("cash", 2000.0)))
     acct.set_watchlist(cfg.get("watchlist") or [])
     for pos in cfg.get("positions") or []:
         if int(pos.get("shares", 0)) > 0 and float(pos.get("avg_cost", 0)) > 0:
@@ -93,28 +109,73 @@ def build_temp_services(cfg: dict, db_path: Path):
             "enable_postmarket_push": False,
             "cooldown_minutes": 45,
             "risk_style": cfg.get("risk_style", "balanced"),
-            "monitor_mode": str(cfg.get("mode") or "stock"),
-            "rebalance_days": int(cfg.get("rebalance_days", 10)),
+            "monitor_mode": str(cfg.get("mode") or "sector_fund_rotation"),
+            "rebalance_days": int(cfg.get("rebalance_days", 7)),
             "rebalance_anchor": str(cfg.get("rebalance_anchor") or "2026-12-14"),
         }
     )
     return acct, store, IntradayMonitorService(store=store, account=acct)
 
 
+def _run_fund_briefing(cfg: dict, settings: dict, now_bj: datetime, dry_run: bool, ignore_holiday: bool) -> None:
+    held_syms = [
+        str(p["symbol"])
+        for p in (cfg.get("positions") or [])
+        if int(p.get("shares", 0)) > 0
+    ]
+    rep = evaluate_etf_rotation(
+        symbols=cfg.get("watchlist") or None,
+        lookback=int(cfg.get("lookback", 20)),
+        rebalance_days=int(cfg.get("rebalance_days", 7)),
+        top_k=int(cfg.get("top_k", 2)),
+        budget=float(cfg.get("budget", 2000.0)),
+        anti_trap=bool(cfg.get("anti_trap", True)),
+        anchor_date=str(cfg.get("rebalance_anchor") or "2026-12-14"),
+        held_symbols=held_syms,
+        fund_holdings=cfg.get("fund_holdings") or [],
+        source="live",
+        refresh=True,
+        now=now_bj,
+    )
+
+    today_str = now_bj.strftime("%Y-%m-%d")
+    sh_qdate = rep.get("sh_quote_date", "")
+    # Auto-skip Chinese public holidays when scheduled on a weekday (14:30 BJ quote date stays previous trading day)
+    if (not ignore_holiday) and sh_qdate and sh_qdate != today_str and now_bj.hour >= 10:
+        print(f"=== MARKET HOLIDAY SKIPPED (today={today_str}, latest SSE quote={sh_qdate}) ===")
+        return
+
+    print("=== DAILY 14:35 FUND BRIEFING (11-SECTOR ANTI-TRAP) ===")
+    print(
+        f"Time={rep['checked_at']} BJ | Cycle={rep['day_in_cycle']}/{rep['rebalance_days']} | "
+        f"Sell={len(rep['sell_actions'])} | Buy={len(rep['buy_actions'])}"
+    )
+    print(rep["title"])
+    print(rep["content"])
+    if not dry_run:
+        res = dispatch_notification(rep["title"], rep["content"], settings)
+        print("PUSH:", res)
+    else:
+        print("PUSH: DRY-RUN (would push daily fund report)")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="GitHub Actions 云端定时量化推送任务")
-    parser.add_argument("task", choices=["premarket", "intraday", "tail", "postmarket"])
+    parser = argparse.ArgumentParser(description="GitHub Actions 云端定时基金/量化推送任务")
+    parser.add_argument(
+        "task",
+        choices=["afternoon_fund", "premarket", "intraday", "tail", "postmarket"],
+    )
     parser.add_argument("--dry-run", action="store_true", help="仅打印不发邮件")
     parser.add_argument("--ignore-heartbeat", action="store_true", help="忽略本机在线状态强制云端巡检")
-    parser.add_argument("--ignore-hours", action="store_true", help="忽略交易时段检查")
-    parser.add_argument("--force-push", action="store_true", help="即使非两周调仓日也强制发送一次ETF轮动简报")
+    parser.add_argument("--ignore-hours", action="store_true", help="忽略交易时段/节假日检查")
+    parser.add_argument("--force-push", action="store_true", help="强制推送一次简报")
     args = parser.parse_args()
 
     cfg = load_cloud_config()
     now_bj = datetime.now(BJ_TZ).replace(tzinfo=None)
     today_str = now_bj.strftime("%Y-%m-%d")
     max_price = float(cfg.get("max_price", 15.0))
-    run_mode = str(cfg.get("mode") or "stock")
+    run_mode = str(cfg.get("mode") or "sector_fund_rotation")
 
     if args.task == "intraday" and not args.ignore_hours:
         from quant.realtime import is_a_share_trading_time
@@ -129,36 +190,12 @@ def main() -> None:
         acct, store, mon = build_temp_services(cfg, db_path)
         settings = store.get_settings()
 
-        if args.task == "premarket":
-            if run_mode == "etf_rotation":
-                held_syms = [
-                    str(p["symbol"])
-                    for p in (cfg.get("positions") or [])
-                    if int(p.get("shares", 0)) > 0
-                ]
-                rep = evaluate_etf_rotation(
-                    symbols=cfg.get("watchlist"),
-                    rebalance_days=int(cfg.get("rebalance_days", 10)),
-                    anchor_date=str(cfg.get("rebalance_anchor") or "2026-12-14"),
-                    held_symbols=held_syms,
-                    source="live",
-                    refresh=True,
-                    now=now_bj,
-                )
-                print("=== PREMARKET (5-ETF BIWEEKLY ROTATION) ===")
-                print(
-                    f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
-                    f"is_rebalance_day={rep['is_rebalance_day']} | "
-                    f"empty_entry_ready={rep['empty_entry_ready']} | held_broken={len(rep['held_broken'])}"
-                )
-                print(rep["title"])
-                print(rep["content"])
-                # Always send 1 concise daily analysis briefing every trading morning (09:03 BJ)
-                if not args.dry_run:
-                    res = dispatch_notification(rep["title"], rep["content"], settings)
-                    print("PUSH:", res)
-                else:
-                    print("PUSH: DRY-RUN (would send daily 09:03 ETF analysis)")
+        if args.task == "afternoon_fund":
+            _run_fund_briefing(cfg, settings, now_bj, dry_run=args.dry_run, ignore_holiday=args.ignore_hours)
+
+        elif args.task == "premarket":
+            if run_mode in ("etf_rotation", "sector_fund_rotation"):
+                _run_fund_briefing(cfg, settings, now_bj, dry_run=args.dry_run, ignore_holiday=True)
             else:
                 plan = mon.generate_premarket_plan(push=not args.dry_run, now=now_bj)
                 print("=== PREMARKET ===")
@@ -182,45 +219,12 @@ def main() -> None:
 
             print(f"=== CLOUD {args.task.upper()} ({now_bj.strftime('%H:%M:%S')} BJ) ===")
             print("Market:", snap["market_mood"], "| Pushed:", len(snap["pushed_now"]))
-            for st in snap["stocks"]:
-                print(
-                    f"  {st['name']}({st['symbol']}): {st['price']:.2f} ({st['pct_chg']:+.2f}%) | "
-                    f"stop={st['stop_loss']:.2f} tp={st['take_profit']:.2f} [{st['status_badge']}]"
-                )
             for p in snap["pushed_now"]:
                 print("  PUSHED:", p["title"], "->", p["channels"])
 
         elif args.task == "postmarket":
-            if run_mode == "etf_rotation":
-                held_syms = [
-                    str(p["symbol"])
-                    for p in (cfg.get("positions") or [])
-                    if int(p.get("shares", 0)) > 0
-                ]
-                rep = evaluate_etf_rotation(
-                    symbols=cfg.get("watchlist"),
-                    rebalance_days=int(cfg.get("rebalance_days", 10)),
-                    anchor_date=str(cfg.get("rebalance_anchor") or "2026-12-14"),
-                    held_symbols=held_syms,
-                    source="live",
-                    refresh=True,
-                    now=now_bj,
-                )
-                print("=== POSTMARKET (5-ETF RISK CHECK) ===")
-                print(
-                    f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
-                    f"empty_entry_ready={rep['empty_entry_ready']} | held_broken={len(rep['held_broken'])}"
-                )
-                print(rep["title"])
-                print(rep["content"])
-                should_push = bool(rep["held_broken"]) or rep["empty_entry_ready"] or args.force_push
-                if should_push and not args.dry_run:
-                    res = dispatch_notification(rep["title"], rep["content"], settings)
-                    print("PUSH:", res)
-                elif should_push and args.dry_run:
-                    print("PUSH: DRY-RUN (would push today)")
-                else:
-                    print("PUSH: SKIPPED (no held ETF broke MA20)")
+            if run_mode in ("etf_rotation", "sector_fund_rotation"):
+                _run_fund_briefing(cfg, settings, now_bj, dry_run=args.dry_run, ignore_holiday=args.ignore_hours)
             else:
                 rev = mon.generate_postmarket_review(push=False, now=now_bj)
                 scr = scan_market_opportunities(top_n=3, max_price=max_price, source="live", account=acct)
