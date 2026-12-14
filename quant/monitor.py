@@ -39,6 +39,7 @@ ACTIONABLE_KEY_PREFIXES = (
     "tp_hit:",
     "tail_sell:",
     "tail_buy:",
+    "catalyst_veto:",
     "market_drop",
     "premarket:",
     "postmarket:",
@@ -77,7 +78,7 @@ class IntradayMonitorService:
         self._last_sent: Dict[str, datetime] = {}
         self._last_heartbeat_ts: float = 0.0
         self._anchors_cache: Dict[str, Tuple[str, Dict[str, float]]] = {}
-        self._catalyst_cache: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self._catalyst_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._latest_snapshot: Optional[Dict[str, Any]] = None
 
     def _ping_pc_heartbeat_async(self) -> None:
@@ -186,12 +187,13 @@ class IntradayMonitorService:
         return anchors
 
     def _get_daily_catalyst(self, symbol: str, stock_name: str = "", force_refresh: bool = False) -> Dict[str, Any]:
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        """Cache live announcements & news with a 10-minute TTL so midday breaking news is caught."""
+        now_ts = time.time()
         cached = self._catalyst_cache.get(symbol)
-        if cached and cached[0] == today_str and not force_refresh:
+        if cached and (now_ts - cached[0]) < 600.0 and not force_refresh:
             return cached[1]
         cat = analyze_stock_catalysts(symbol, stock_name=stock_name, include_news=True)
-        self._catalyst_cache[symbol] = (today_str, cat)
+        self._catalyst_cache[symbol] = (now_ts, cat)
         return cat
 
     def _can_send(self, alert_key: str, cooldown_min: int, now: datetime) -> bool:
@@ -700,11 +702,18 @@ class IntradayMonitorService:
             pnl_pct = round(((live_px / avg_cost) - 1.0) * 100.0, 2) if is_held and avg_cost > 0 else 0.0
 
             cat_live = (
-                {"strategy_adjustment": compute_catalyst_strategy_adjustment(0.0, False), "sentiment_label": "消息面中性"}
+                {
+                    "strategy_adjustment": compute_catalyst_strategy_adjustment(0.0, False),
+                    "sentiment_label": "消息面中性",
+                    "veto_buy": False,
+                    "veto_reason": "",
+                }
                 if mock_quotes is not None
                 else self._get_daily_catalyst(sym, stock_name=name)
             )
             adj = cat_live.get("strategy_adjustment") or compute_catalyst_strategy_adjustment(0.0, False)
+            cat_label = str(cat_live.get("sentiment_label") or "消息面中性")
+            cat_veto = bool(cat_live.get("veto_buy", False))
             eff_hard_stop = profile["hard_stop"] * float(adj["hard_stop_mult"])
             eff_atr_mult = profile["atr_mult"] * float(adj["atr_stop_mult_scale"])
             tp_scale = float(adj["take_profit_scale"])
@@ -726,10 +735,27 @@ class IntradayMonitorService:
             live_advice = "当前走势在安全区间，无需操作" if is_held else "未到确认买点，耐心等待"
 
             if is_held:
+                if adj.get("force_exit_if_held") or cat_veto:
+                    status_badge = "突发重大利空 · 建议卖出"
+                    status_level = "danger"
+                    live_advice = f"实时抓到重大利空（{cat_live.get('veto_reason') or cat_label}），建议优先卖出避险！"
+                    triggered_alerts.append(
+                        {
+                            "key": f"catalyst_veto:{sym}",
+                            "level": "danger",
+                            "symbol": sym,
+                            "name": name,
+                            "title": f"【利空排雷】{name}({sym}) 突发重大利空",
+                            "message": (
+                                f"情况：实时抓到重大利空（{cat_live.get('veto_reason') or cat_label}），现价 {live_px:.2f}。\n"
+                                f"建议：优先卖出避险，严禁补仓。"
+                            ),
+                        }
+                    )
                 if live_px <= stop_loss:
                     status_badge = "触发止损 · 建议卖出"
                     status_level = "danger"
-                    live_advice = f"现价 {live_px:.2f} 已跌破止损位 {stop_loss:.2f}（盈亏 {pnl_pct:+.1f}%），建议果断卖出止损！"
+                    live_advice = f"现价 {live_px:.2f} 已跌破止损位 {stop_loss:.2f}（盈亏 {pnl_pct:+.1f}%，{cat_label}），建议果断卖出止损！"
                     triggered_alerts.append(
                         {
                             "key": f"stop_hit:{sym}",
@@ -738,7 +764,7 @@ class IntradayMonitorService:
                             "name": name,
                             "title": f"【卖出】{name}({sym}) 跌破止损 {stop_loss:.2f}",
                             "message": (
-                                f"情况：现价 {live_px:.2f}（{pct_chg:+.2f}%，持仓盈亏 {pnl_pct:+.1f}%），已破止损位 {stop_loss:.2f}，大盘 {sh_pct:+.2f}%。\n"
+                                f"情况：现价 {live_px:.2f}（{pct_chg:+.2f}%，盈亏 {pnl_pct:+.1f}%）破止损 {stop_loss:.2f}｜{cat_label}｜大盘 {sh_pct:+.2f}%。\n"
                                 f"建议：立即卖出止损，控制亏损。"
                             ),
                         }
@@ -810,19 +836,19 @@ class IntradayMonitorService:
                         }
                     )
             else:
-                if in_tail and live_px > ma20 and ema_bull and sh_pct > -1.0:
+                if in_tail and (not cat_veto) and float(adj["position_scale"]) > 0.0 and live_px > ma20 and ema_bull and sh_pct > -1.0:
                     status_badge = "尾盘确认 · 建议关注买点"
                     status_level = "buy"
-                    live_advice = f"尾盘站稳 20 日线({ma20:.2f})且大盘稳定({sh_pct:+.2f}%)，符合开仓条件，止损参考 {stop_loss:.2f}。"
+                    live_advice = f"尾盘站稳 20 日线({ma20:.2f})且{cat_label}、大盘稳定({sh_pct:+.2f}%)，符合开仓条件，止损参考 {stop_loss:.2f}。"
                     triggered_alerts.append(
                         {
                             "key": f"tail_buy:{sym}",
                             "level": "buy",
                             "symbol": sym,
                             "name": name,
-                            "title": f"【尾盘买】{name}({sym}) 站稳多头",
+                            "title": f"【尾盘买】{name}({sym}) 站稳多头({cat_label})",
                             "message": (
-                                f"情况：尾盘现价 {live_px:.2f}（{pct_chg:+.2f}%）站稳20日线({ma20:.2f})，大盘 {sh_pct:+.2f}%。\n"
+                                f"情况：尾盘现价 {live_px:.2f}（{pct_chg:+.2f}%）站稳20日线｜{cat_label}｜大盘 {sh_pct:+.2f}%。\n"
                                 f"建议：可分批买入，止损 {stop_loss:.2f}，目标 {take_profit:.2f}。"
                             ),
                         }
