@@ -148,11 +148,17 @@ def main() -> None:
                 print("=== PREMARKET (5-ETF BIWEEKLY ROTATION) ===")
                 print(
                     f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
-                    f"is_rebalance_day={rep['is_rebalance_day']} | held_broken={len(rep['held_broken'])}"
+                    f"is_rebalance_day={rep['is_rebalance_day']} | "
+                    f"empty_entry_ready={rep['empty_entry_ready']} | held_broken={len(rep['held_broken'])}"
                 )
                 print(rep["title"])
                 print(rep["content"])
-                should_push = rep["is_rebalance_day"] or bool(rep["held_broken"]) or args.force_push
+                should_push = (
+                    rep["is_rebalance_day"]
+                    or rep["empty_entry_ready"]
+                    or bool(rep["held_broken"])
+                    or args.force_push
+                )
                 if should_push and not args.dry_run:
                     res = dispatch_notification(rep["title"], rep["content"], settings)
                     print("PUSH:", res)
@@ -210,11 +216,11 @@ def main() -> None:
                 print("=== POSTMARKET (5-ETF RISK CHECK) ===")
                 print(
                     f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
-                    f"held_broken={len(rep['held_broken'])}"
+                    f"empty_entry_ready={rep['empty_entry_ready']} | held_broken={len(rep['held_broken'])}"
                 )
                 print(rep["title"])
                 print(rep["content"])
-                should_push = bool(rep["held_broken"]) or args.force_push
+                should_push = bool(rep["held_broken"]) or rep["empty_entry_ready"] or args.force_push
                 if should_push and not args.dry_run:
                     res = dispatch_notification(rep["title"], rep["content"], settings)
                     print("PUSH:", res)

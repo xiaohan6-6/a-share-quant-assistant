@@ -158,6 +158,9 @@ def evaluate_etf_rotation(
     held_broken = [
         r for r in rankings if r["is_held"] and (not r["live_above_ma20"] or not r["above_ma20"])
     ]
+    # Matches backtest line 86 (`or not current_alloc`): when empty-handed, enter immediately
+    # on the very first day any ETF crosses above MA20 + momentum threshold (no waiting 2 weeks!)
+    empty_entry_ready = (len(held_set) == 0) and (len(eligible_picks) > 0)
 
     report: Dict[str, Any] = {
         "date": today_str,
@@ -168,6 +171,7 @@ def evaluate_etf_rotation(
         "days_until_next": days_until_next,
         "is_rebalance_day": is_rebalance_day,
         "held_broken": held_broken,
+        "empty_entry_ready": empty_entry_ready,
         "rankings": rankings,
         "top1": top1,
         "top2": top2,
@@ -186,6 +190,7 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
     top2 = report.get("top2") or []
     rankings = report.get("rankings") or []
     held_broken = report.get("held_broken") or []
+    empty_entry_ready = bool(report.get("empty_entry_ready", False))
     days_next = int(report.get("days_until_next", 10))
     is_rebal = bool(report.get("is_rebalance_day", False))
 
@@ -203,9 +208,10 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
         )
         return title, content
 
-    if is_rebal:
+    if is_rebal or empty_entry_ready:
         if top1:
-            title = f"【两周ETF调仓日】首选 {top1['name']}({top1['symbol']})"
+            tag = "两周ETF调仓日" if is_rebal else "ETF起爆买点"
+            title = f"【{tag}】首选 {top1['name']}({top1['symbol']})"
             if len(top2) >= 2:
                 action_line = (
                     f"• 操作：资金<3000买第1名 {top1['name']}({top1['symbol']}，约{top1['lot_cost']:.0f}元/手)；"
