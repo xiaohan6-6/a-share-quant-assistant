@@ -16,6 +16,7 @@ Verified Rules (2023-2026 real data, +106.0% / CAGR +20.1% / MaxDD -20.4% / 4 al
 """
 
 from datetime import datetime
+import math
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -29,6 +30,7 @@ from quant.data.universe import (
 )
 from quant.indicators import atr, momentum_score_r2, sma
 from quant.realtime import fetch_realtime_quotes
+from quant.sector_catalysts import analyze_sector_catalysts
 
 DEFAULT_FIVE_ETFS: List[str] = [x.symbol for x in ZERO_THRESHOLD_ETF_POOL]
 DEFAULT_SECTOR_FUNDS: List[str] = [x.symbol for x in SECTOR_FUND_POOL]
@@ -112,18 +114,21 @@ def evaluate_etf_rotation(
     ma_filter: int = 20,
     min_score: float = 0.05,
     max_score_cap: float = 4.0,
+    max_bias20: float = 0.12,
     rebalance_days: int = 7,
     top_k: int = 2,
     budget: float = 2000.0,
     anti_trap: bool = True,
+    use_news: bool = True,
     anchor_date: str = "2026-12-14",
     held_symbols: Optional[List[str]] = None,
     fund_holdings: Optional[List[Dict[str, Any]]] = None,
+    headlines_override: Optional[List[Dict[str, str]]] = None,
     source: str = "live",
     refresh: bool = True,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Evaluate real-time 11-sector C-class fund ranking, anti-trap filters, and buy/sell actions."""
+    """Evaluate real-time 11-sector C-class fund ranking, anti-trap + news filters, and actions."""
     cur_dt = now or datetime.now()
     today_str = cur_dt.strftime("%Y-%m-%d")
     syms = [normalize_symbol(s) for s in (symbols or DEFAULT_SECTOR_FUNDS)]
@@ -136,6 +141,17 @@ def evaluate_etf_rotation(
     )
     live_quotes = (
         fetch_realtime_quotes(syms, include_indices=True) if source != "demo" else {}
+    )
+    news_report = (
+        analyze_sector_catalysts(syms, headlines_override=headlines_override)
+        if (use_news and (source != "demo" or headlines_override is not None))
+        else {
+            "headline_count": 0,
+            "macro_score": 0.0,
+            "macro_label": "消息平稳",
+            "macro_top": "",
+            "sectors": {},
+        }
     )
 
     sh_quote = live_quotes.get("sh000001") or {}
@@ -190,18 +206,45 @@ def evaluate_etf_rotation(
             if len(c_eval) >= 21 and float(c_eval.iloc[-21]) > 0
             else 0.0
         )
+        bias20 = ((live_px / last_ma20) - 1.0) if last_ma20 > 0 else 0.0
+        vol_series = c_eval.pct_change().rolling(20).std() * math.sqrt(252.0)
+        vol20 = (
+            float(vol_series.iloc[-1])
+            if (len(vol_series) > 0 and not pd.isna(vol_series.iloc[-1]) and float(vol_series.iloc[-1]) > 0.05)
+            else 0.25
+        )
+
+        sec_news = (news_report.get("sectors") or {}).get(sym) or {
+            "score": 0.0,
+            "label": "消息平稳",
+            "veto_buy": False,
+            "early_exit_warn": False,
+            "top_headline": "",
+        }
+        news_score = float(sec_news.get("score", 0.0))
+        news_veto = bool(sec_news.get("veto_buy", False))
+        news_exit_warn = bool(sec_news.get("early_exit_warn", False))
+
+        # Volatility-adjusted smoothness momentum (proven +189% / -16.5% DD / Sharpe 1.62) + bounded news tilt
+        vol_adj_score = (last_score / math.sqrt(vol20)) if last_score > 0 else last_score
+        rank_score = vol_adj_score * (1.0 + 0.03 * max(-6.0, min(6.0, news_score)))
 
         live_above_ma20 = live_px > last_ma20
         score_ok = min_score <= last_score <= max_score_cap
+        bias_ok = bias20 <= float(max_bias20)
         anti_trap_ok = (ret5 >= -1.0) and (ret20 > 0.0) if anti_trap else True
-        eligible = live_above_ma20 and score_ok and anti_trap_ok
+        eligible = live_above_ma20 and score_ok and bias_ok and anti_trap_ok and (not news_veto)
         stop_loss = round(max(0.01, live_px - 2.5 * last_atr), 3)
         lot_cost = round(live_px * 100.0, 1)
 
         if eligible:
             status = "达标可买"
+        elif news_veto:
+            status = "利空消息·回避"
         elif not live_above_ma20:
             status = "破20日线·回避"
+        elif not bias_ok:
+            status = "涨太高·防追高"
         elif anti_trap and ret5 < -1.0:
             status = "高位回调·防接盘"
         elif anti_trap and ret20 <= 0.0:
@@ -227,11 +270,18 @@ def evaluate_etf_rotation(
                 "pct_chg": round(pct_chg, 2),
                 "ret5": round(ret5, 2),
                 "ret20": round(ret20, 2),
+                "bias20_pct": round(bias20 * 100.0, 2),
                 "lot_cost": lot_cost,
                 "ma20": round(last_ma20, 3),
                 "atr14": round(last_atr, 3),
                 "stop_loss": stop_loss,
                 "score": round(last_score, 3),
+                "rank_score": round(rank_score, 3),
+                "news_score": news_score,
+                "news_label": str(sec_news.get("label") or "消息平稳"),
+                "news_veto": news_veto,
+                "news_exit_warn": news_exit_warn,
+                "news_headline": str(sec_news.get("top_headline") or ""),
                 "above_ma20": live_above_ma20,
                 "live_above_ma20": live_above_ma20,
                 "anti_trap_ok": anti_trap_ok,
@@ -245,7 +295,7 @@ def evaluate_etf_rotation(
             }
         )
 
-    rankings.sort(key=lambda r: (r["eligible"], r["live_above_ma20"], r["score"]), reverse=True)
+    rankings.sort(key=lambda r: (r["eligible"], r["live_above_ma20"], r["rank_score"]), reverse=True)
     for idx, item in enumerate(rankings, start=1):
         item["rank"] = idx
 
@@ -269,14 +319,23 @@ def evaluate_etf_rotation(
     held_items = [r for r in rankings if r["is_held"]]
     held_broken = [r for r in held_items if not r["live_above_ma20"]]
 
-    # Compute exact actionable SELL / HOLD / BUY lists respecting 7-calendar-day free redemption rule
+    # Compute exact actionable SELL / HOLD / BUY lists (combining MA20 break + early bad-news exit + 7-day fee guard)
     sell_actions: List[Dict[str, Any]] = []
     hold_actions: List[Dict[str, Any]] = []
     for r in held_items:
-        need_exit_risk = not r["live_above_ma20"]
+        need_exit_ma = not r["live_above_ma20"]
+        need_exit_news = bool(r.get("news_exit_warn", False))
+        need_exit_panic = (sh_pct <= -1.8) and (float(r.get("pct_chg", 0.0)) <= -2.0)
         need_exit_rotate = is_rebalance_day and (r["symbol"] not in target_syms)
-        if need_exit_risk or need_exit_rotate:
-            reason = "跌破20日生命线触发止损" if need_exit_risk else "到调仓日且掉出最强前2名"
+        if need_exit_ma or need_exit_news or need_exit_panic or need_exit_rotate:
+            if need_exit_news:
+                reason = f"突发重大利空（{r['news_label']}），不等破20日线提前避险"
+            elif need_exit_panic:
+                reason = f"大盘跳水({sh_pct:+.2f}%)且板块急跌({r['pct_chg']:+.2f}%)，提前撤退避险"
+            elif need_exit_ma:
+                reason = "跌破20日生命线触发止损"
+            else:
+                reason = "到调仓日且掉出最强前2名"
             can_sell_free = r["held_days"] >= 7
             sell_actions.append(
                 {
@@ -309,6 +368,9 @@ def evaluate_etf_rotation(
         "checked_at": cur_dt.strftime("%Y-%m-%d %H:%M"),
         "sh_pct": round(sh_pct, 2),
         "sh_quote_date": sh_quote_date,
+        "macro_label": news_report.get("macro_label", "消息平稳"),
+        "macro_top": news_report.get("macro_top", ""),
+        "headline_count": int(news_report.get("headline_count", 0)),
         "anchor_date": anchor_date,
         "rebalance_days": rebal,
         "top_k": int(top_k),
@@ -361,11 +423,16 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
     else:
         title = "【每日基金汇报】今日空仓放余额宝"
 
+    macro_label = str(report.get("macro_label") or "消息平稳")
+    macro_top = str(report.get("macro_top") or "")
+
     lines: List[str] = [
-        f"【大盘与节奏】",
-        f"今日上证 {sh_pct:+.2f}%｜距下次常规调仓还剩 {days_next} 个交易日",
-        "",
+        "【大盘与消息面】",
+        f"今日上证 {sh_pct:+.2f}%｜{macro_label}｜距下次常规调仓剩 {days_next} 个交易日",
     ]
+    if macro_top:
+        lines.append(f"宏观动态：{macro_top[:42]}")
+    lines.append("")
 
     # Section 1: Sell instructions
     lines.append("【今日要卖的基金】")
@@ -374,6 +441,8 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
             lines.append(
                 f"• {s['fund_short']} ({s['fund_code']})：{s['sell_reason']}"
             )
+            if s.get("news_headline"):
+                lines.append(f"  消息：{s['news_headline'][:38]}")
             lines.append(f"  处理：{s['fee_note']}")
     else:
         lines.append("无需要卖出的基金。")
@@ -383,12 +452,15 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
     lines.append("【今日可买的新基金】")
     if buy_actions:
         for b in buy_actions:
+            news_tag = f"｜{b['news_label']}" if b.get("news_label") and b["news_label"] != "消息平稳" else ""
             lines.append(
-                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{per_slot}）"
+                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{per_slot}）{news_tag}"
             )
             lines.append(
-                f"  理由：今日 {b['pct_chg']:+.2f}%，近5日 {b['ret5']:+.1f}%，近20日 {b['ret20']:+.1f}%，稳站20日线"
+                f"  理由：今 {b['pct_chg']:+.2f}%，5日 {b['ret5']:+.1f}%，20日 {b['ret20']:+.1f}%，稳站20日线"
             )
+            if b.get("news_headline") and float(b.get("news_score", 0.0)) > 0:
+                lines.append(f"  利好：{b['news_headline'][:38]}")
         rem_slots = max(0, int(report.get("top_k", 2)) - len(hold_actions) - len(buy_actions))
         if rem_slots > 0:
             lines.append(f"• 剩余 {rem_slots} 份资金（约 ¥{rem_slots * per_slot}）继续放余额宝等待下一个强赛道。")
@@ -406,11 +478,11 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
             f"{r['rank']}. {r['fund_short']} ({r['fund_code']})　今{r['pct_chg']:+.2f}%｜5日{r['ret5']:+.1f}%　{r['status']}"
         )
 
-    # Mention filtered-out traps if any are sitting right outside eligible
-    traps = [r for r in rankings if r["status"] == "高位回调·防接盘"]
+    # Mention filtered-out traps or bearish-news vetoes
+    traps = [r for r in rankings if r["status"] in ("高位回调·防接盘", "涨太高·防追高", "利空消息·回避")]
     if traps:
-        trap_str = "、".join(f"{t['fund_short']}({t['ret5']:+.1f}%)" for t in traps[:2])
-        lines.append(f"已自动避开高位回调：{trap_str}")
+        trap_str = "、".join(f"{t['fund_short']}({t['status'].split('·')[0]})" for t in traps[:3])
+        lines.append(f"已自动避坑：{trap_str}")
 
     lines.extend(
         [

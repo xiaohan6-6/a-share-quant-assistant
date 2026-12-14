@@ -381,6 +381,21 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
         self.assertIn("操作提醒", rep["content"])
         self.assertIn("满7天", rep["content"])
 
+        # Severe bearish sector headline must trigger early exit warning for a held fund
+        rep_bad = evaluate_etf_rotation(
+            source="demo",
+            refresh=False,
+            anchor_date="2026-12-14",
+            fund_holdings=[{"fund_code": "007301", "buy_date": "2026-12-01", "amount": 1000.0}],
+            headlines_override=[
+                {"time": "2026-12-14 14:10", "text": "突发：美国对半导体芯片实施新一轮出口管制与制裁", "source": "测试"}
+            ],
+            now=datetime(2026, 12, 14, 14, 35),
+        )
+        sell_codes = [s["fund_code"] for s in rep_bad["sell_actions"]]
+        self.assertIn("007301", sell_codes)
+        self.assertIn("利空", rep_bad["sell_actions"][0]["sell_reason"])
+
         # In etf_rotation mode with no held positions, intraday monitor must stay silent (no tail_buy/trend_forecast spam)
         with tempfile.TemporaryDirectory() as tmpdir:
             db = Path(tmpdir) / "etf_mon.db"
