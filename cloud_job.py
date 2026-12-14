@@ -27,6 +27,7 @@ from quant.screener import scan_market_opportunities
 
 BJ_TZ = timezone(timedelta(hours=8))
 STATE_FILE = Path(__file__).resolve().parent / ".cloud_state" / "cooldowns.json"
+FUND_PUSH_DATE_FILE = Path(__file__).resolve().parent / ".cloud_state" / "last_fund_push.txt"
 PC_HEARTBEAT_TTL_SECONDS = 360  # 6 minutes
 
 
@@ -117,7 +118,28 @@ def build_temp_services(cfg: dict, db_path: Path):
     return acct, store, IntradayMonitorService(store=store, account=acct)
 
 
-def _run_fund_briefing(cfg: dict, settings: dict, now_bj: datetime, dry_run: bool, ignore_holiday: bool) -> None:
+def _run_fund_briefing(
+    cfg: dict,
+    settings: dict,
+    now_bj: datetime,
+    dry_run: bool,
+    ignore_holiday: bool,
+    force_push: bool = False,
+) -> None:
+    today_str = now_bj.strftime("%Y-%m-%d")
+
+    # Cross-slot & PC-vs-Cloud deduplication: never send two briefings on the same trading day
+    if not force_push:
+        env_last = os.environ.get("LAST_FUND_PUSH_DATE", "").strip()
+        file_last = (
+            FUND_PUSH_DATE_FILE.read_text(encoding="utf-8").strip()
+            if FUND_PUSH_DATE_FILE.exists()
+            else ""
+        )
+        if env_last == today_str or file_last == today_str:
+            print(f"=== DAILY FUND BRIEFING ALREADY SENT TODAY ({today_str}) -> SKIPPED ===")
+            return
+
     held_syms = [
         str(p["symbol"])
         for p in (cfg.get("positions") or [])
@@ -138,7 +160,6 @@ def _run_fund_briefing(cfg: dict, settings: dict, now_bj: datetime, dry_run: boo
         now=now_bj,
     )
 
-    today_str = now_bj.strftime("%Y-%m-%d")
     sh_qdate = rep.get("sh_quote_date", "")
     # Auto-skip Chinese public holidays when scheduled on a weekday (14:30 BJ quote date stays previous trading day)
     if (not ignore_holiday) and sh_qdate and sh_qdate != today_str and now_bj.hour >= 10:
@@ -154,6 +175,8 @@ def _run_fund_briefing(cfg: dict, settings: dict, now_bj: datetime, dry_run: boo
     print(rep["content"])
     if not dry_run:
         res = dispatch_notification(rep["title"], rep["content"], settings)
+        FUND_PUSH_DATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        FUND_PUSH_DATE_FILE.write_text(today_str, encoding="utf-8")
         print("PUSH:", res)
     else:
         print("PUSH: DRY-RUN (would push daily fund report)")
@@ -191,7 +214,14 @@ def main() -> None:
         settings = store.get_settings()
 
         if args.task == "afternoon_fund":
-            _run_fund_briefing(cfg, settings, now_bj, dry_run=args.dry_run, ignore_holiday=args.ignore_hours)
+            _run_fund_briefing(
+                cfg,
+                settings,
+                now_bj,
+                dry_run=args.dry_run,
+                ignore_holiday=args.ignore_hours,
+                force_push=args.force_push,
+            )
 
         elif args.task == "premarket":
             if run_mode in ("etf_rotation", "sector_fund_rotation"):

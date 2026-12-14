@@ -2,8 +2,10 @@ name: Daily 14:35 Fund Briefing
 
 on:
   schedule:
-    # Mon-Fri 14:27 Beijing Time (06:27 UTC) -> off-peak minute, arrives ~14:30-14:38 BJ before 15:00 NAV cutoff
-    - cron: "27 6 * * 1-5"
+    # Dual-slot staggered schedule (Mon-Fri 14:18 BJ + 14:38 BJ backup) with automatic deduplication:
+    # Even if GitHub delays or drops the first slot, the second slot delivers before Alipay's 15:00 cutoff.
+    - cron: "18 6 * * 1-5"
+    - cron: "38 6 * * 1-5"
   workflow_dispatch:
     inputs:
       task:
@@ -13,6 +15,10 @@ on:
         type: choice
         options:
           - afternoon_fund
+
+concurrency:
+  group: daily-fund-briefing
+  cancel-in-progress: false
 
 jobs:
   send-fund-briefing:
@@ -30,15 +36,24 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run 14:35 daily 11-sector fund analysis & push
+      - name: Restore daily fund push deduplication state
+        uses: actions/cache@v4
+        with:
+          path: .cloud_state
+          key: fund-push-state-${{ github.run_id }}
+          restore-keys: |
+            fund-push-state-
+
+      - name: Run daily 11-sector fund analysis & push (deduplicated)
         env:
           QQ_EMAIL: ${{ secrets.QQ_EMAIL }}
           QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          LAST_FUND_PUSH_DATE: ${{ vars.LAST_FUND_PUSH_DATE }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python cloud_job.py afternoon_fund --ignore-hours
+            python cloud_job.py afternoon_fund --ignore-hours --force-push
           else
             python cloud_job.py afternoon_fund
           fi
