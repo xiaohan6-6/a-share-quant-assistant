@@ -153,19 +153,12 @@ def main() -> None:
                 )
                 print(rep["title"])
                 print(rep["content"])
-                should_push = (
-                    rep["is_rebalance_day"]
-                    or rep["empty_entry_ready"]
-                    or bool(rep["held_broken"])
-                    or args.force_push
-                )
-                if should_push and not args.dry_run:
+                # Always send 1 concise daily analysis briefing every trading morning (09:03 BJ)
+                if not args.dry_run:
                     res = dispatch_notification(rep["title"], rep["content"], settings)
                     print("PUSH:", res)
-                elif should_push and args.dry_run:
-                    print("PUSH: DRY-RUN (would push today)")
                 else:
-                    print("PUSH: SKIPPED (quiet non-rebalance day)")
+                    print("PUSH: DRY-RUN (would send daily 09:03 ETF analysis)")
             else:
                 plan = mon.generate_premarket_plan(push=not args.dry_run, now=now_bj)
                 print("=== PREMARKET ===")

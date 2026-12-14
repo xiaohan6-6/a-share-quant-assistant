@@ -226,9 +226,19 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
             title = "【两周ETF调仓日】5只全弱·空仓防御"
             action_line = "• 操作：5只ETF全部偏弱或跌破20日线，本轮空仓拿现金观望，不硬买。"
     else:
-        lead = f"{top1['name']}({top1['symbol']})" if top1 else "空仓防御"
-        title = f"【ETF轮动进度】距下次调仓还剩 {days_next} 个交易日｜当前第1：{lead}"
-        action_line = f"• 操作：非调仓日，按原持仓拿住即可（还剩 {days_next} 个交易日再调仓）"
+        if top1:
+            lead = f"{top1['name']}({top1['symbol']})"
+            title = f"【每日ETF分析】正常持有/还剩{days_next}天调仓｜当前第1：{lead}"
+            action_line = f"• 结论：非调仓日，按原计划拿住即可（还剩 {days_next} 个交易日调仓）"
+        else:
+            nearest = rankings[0] if rankings else None
+            near_hint = (
+                f"最接近起爆：{nearest['name']}({nearest['symbol']}，现价{nearest['live_price']:.3f})"
+                if nearest
+                else "全市场偏弱"
+            )
+            title = "【每日ETF分析】5只全弱·今日继续空仓"
+            action_line = f"• 结论：今天5只ETF均未走强，继续空仓不动（{near_hint}）"
 
     rank_parts = []
     for r in rankings[:5]:
