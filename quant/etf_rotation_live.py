@@ -434,6 +434,22 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
         lines.append(f"宏观动态：{macro_top[:42]}")
     lines.append("")
 
+    # Section 0.5: Current held funds overview (with exact 7-day free-redemption countdown)
+    if hold_actions:
+        lines.append("【当前持仓状态】")
+        for h in hold_actions:
+            amt_txt = f" ¥{h['held_amount']:.0f}" if float(h.get("held_amount", 0)) > 0 else ""
+            hdays = int(h.get("held_days", 0))
+            if hdays >= 7:
+                fee_txt = f"已持满{hdays}天(0赎回费)"
+            else:
+                left = max(1, 7 - hdays)
+                fee_txt = f"已持{hdays}天(还差{left}天免赎回费)"
+            lines.append(
+                f"• {h['fund_short']} ({h['fund_code']}){amt_txt}｜今 {h['pct_chg']:+.2f}%｜{fee_txt}｜站稳20日线安全"
+            )
+        lines.append("")
+
     # Section 1: Sell instructions
     lines.append("【今日要卖的基金】")
     if sell_actions:

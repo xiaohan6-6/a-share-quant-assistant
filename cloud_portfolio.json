@@ -19,8 +19,16 @@
     "518880",
     "513100"
   ],
-  "fund_holdings": [],
-  "cash": 2000.0,
+  "fund_holdings": [
+    {
+      "symbol": "159928",
+      "fund_code": "012857",
+      "name": "大消费联接C",
+      "buy_date": "2026-12-14",
+      "amount": 300.0
+    }
+  ],
+  "cash": 1700.0,
   "max_price": 15.0,
   "risk_style": "balanced",
   "positions": []
