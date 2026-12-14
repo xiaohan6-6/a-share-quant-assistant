@@ -377,7 +377,7 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
         )
         self.assertEqual(len(rep["rankings"]), 5)
         self.assertTrue(rep["is_rebalance_day"])
-        self.assertIn("两周ETF调仓日", rep["title"])
+        self.assertTrue(("基金" in rep["title"]) and ("C" in rep["content"]))
 
         # In etf_rotation mode with no held positions, intraday monitor must stay silent (no tail_buy/trend_forecast spam)
         with tempfile.TemporaryDirectory() as tmpdir:

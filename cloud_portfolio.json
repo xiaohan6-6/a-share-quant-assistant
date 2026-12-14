@@ -1,9 +1,11 @@
 {
   "mode": "etf_rotation",
+  "channel": "off_exchange_fund_c",
+  "budget": 2000.0,
   "rebalance_days": 10,
   "rebalance_anchor": "2026-12-14",
   "watchlist": ["510300", "510500", "510880", "518880", "513100"],
-  "cash": 5.0,
+  "cash": 2000.0,
   "max_price": 15.0,
   "risk_style": "balanced",
   "positions": []

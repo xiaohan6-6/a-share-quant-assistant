@@ -23,6 +23,15 @@ from quant.realtime import fetch_realtime_quotes
 
 DEFAULT_FIVE_ETFS: List[str] = [x.symbol for x in ZERO_THRESHOLD_ETF_POOL]
 
+# Verified 1:1 off-exchange C-class ETF feeder funds (0 buy fee, 0 sell fee >= 7 calendar days, 10 RMB min)
+FUND_FEEDER_MAP: Dict[str, Dict[str, str]] = {
+    "510300": {"fund_code": "006131", "fund_name": "华泰柏瑞沪深300ETF联接C", "short_name": "沪深300联接C"},
+    "510500": {"fund_code": "004348", "fund_name": "南方中证500ETF联接C", "short_name": "中证500联接C"},
+    "510880": {"fund_code": "012762", "fund_name": "华泰柏瑞红利ETF联接C", "short_name": "红利联接C"},
+    "518880": {"fund_code": "002611", "fund_name": "博时黄金ETF联接C", "short_name": "黄金联接C"},
+    "513100": {"fund_code": "006479", "fund_name": "广发纳斯达克100ETF联接C", "short_name": "纳指100联接C"},
+}
+
 
 def count_trading_days_since(
     trading_dates: pd.DatetimeIndex,
@@ -114,10 +123,14 @@ def evaluate_etf_rotation(
         else:
             status = "动量偏弱"
 
+        feeder = FUND_FEEDER_MAP.get(sym) or {}
         rankings.append(
             {
                 "symbol": sym,
                 "name": meta.name,
+                "fund_code": feeder.get("fund_code", sym),
+                "fund_name": feeder.get("fund_name", meta.name),
+                "fund_short": feeder.get("short_name", meta.name),
                 "category": meta.category,
                 "close": round(last_close, 3),
                 "live_price": round(live_px, 3),
@@ -185,7 +198,7 @@ def evaluate_etf_rotation(
 
 
 def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
-    """Build an ultra-concise 4-line WeChat/email alert for the biweekly 5-ETF rotation."""
+    """Build an ultra-concise 4-line WeChat/email alert tailored for <=2000 RMB C-class funds."""
     top1 = report.get("top1")
     top2 = report.get("top2") or []
     rankings = report.get("rankings") or []
@@ -195,57 +208,64 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
     is_rebal = bool(report.get("is_rebalance_day", False))
 
     if held_broken:
-        broken_str = "、".join(f"{r['name']}({r['symbol']} 现{r['live_price']:.3f}<20日线{r['ma20']:.3f})" for r in held_broken)
-        title = f"【ETF风控卖出】{held_broken[0]['name']}跌破20日线"
+        broken_str = "、".join(
+            f"{r['fund_short']}({r['fund_code']} 现{r['live_price']:.3f}<20日线{r['ma20']:.3f})"
+            for r in held_broken
+        )
+        title = f"【基金风控卖出】{held_broken[0]['fund_short']}({held_broken[0]['fund_code']})跌破20日线"
         alt = (
-            f"若换仓可看当前第1名 {top1['name']}({top1['symbol']})"
+            f"换仓参考：{top1['fund_short']}({top1['fund_code']})"
             if top1
-            else "当前5只ETF均弱，卖出后空仓拿现金防御"
+            else "5只基金均弱，卖出后先放余额宝空仓避险"
         )
         content = (
-            f"情况：{broken_str}，触发日线防守止损。\n"
-            f"建议：立即卖出离场（不用等两周调仓日）；{alt}。"
+            f"情况：{broken_str}，触发防守止损。\n"
+            f"建议：若已持满7天，15:00前赎回（0赎回费）；未满7天可等满7天再赎避开1.5%罚金；{alt}。"
         )
         return title, content
 
     if is_rebal or empty_entry_ready:
         if top1:
-            tag = "两周ETF调仓日" if is_rebal else "ETF起爆买点"
-            title = f"【{tag}】首选 {top1['name']}({top1['symbol']})"
+            tag = "两周基金调仓日" if is_rebal else "基金起爆买点"
+            title = f"【{tag}】买 {top1['fund_short']}({top1['fund_code']})"
             if len(top2) >= 2:
                 action_line = (
-                    f"• 操作：资金<3000买第1名 {top1['name']}({top1['symbol']}，约{top1['lot_cost']:.0f}元/手)；"
-                    f"≥3000可平分买 {top2[0]['name']} + {top2[1]['name']}"
+                    f"• 操作（15:00前支付宝/天天基金）：预算≤1000买第1名 {top1['fund_short']}({top1['fund_code']})；"
+                    f"1000~2000可对半分买 {top2[0]['fund_short']}({top2[0]['fund_code']}) + {top2[1]['fund_short']}({top2[1]['fund_code']})"
                 )
             else:
                 action_line = (
-                    f"• 操作：仅 {top1['name']}({top1['symbol']}) 站稳多头，约{top1['lot_cost']:.0f}元/手，"
-                    f"建议配置它（剩余资金留现金）"
+                    f"• 操作（15:00前支付宝/天天基金）：仅 {top1['fund_short']}({top1['fund_code']}) 站稳多头，可买它（剩余留现金）"
                 )
         else:
-            title = "【两周ETF调仓日】5只全弱·空仓防御"
-            action_line = "• 操作：5只ETF全部偏弱或跌破20日线，本轮空仓拿现金观望，不硬买。"
+            title = "【每日基金分析】5只全弱·今日空仓放余额宝"
+            nearest = rankings[0] if rankings else None
+            near_hint = (
+                f"最接近起爆：{nearest['fund_short']}({nearest['fund_code']})"
+                if nearest
+                else ""
+            )
+            action_line = f"• 结论：今天5只基金均偏弱未达标，继续空仓不动（{near_hint}）"
     else:
         if top1:
-            lead = f"{top1['name']}({top1['symbol']})"
-            title = f"【每日ETF分析】正常持有/还剩{days_next}天调仓｜当前第1：{lead}"
-            action_line = f"• 结论：非调仓日，按原计划拿住即可（还剩 {days_next} 个交易日调仓）"
+            title = f"【每日基金分析】拿住不动(剩{days_next}天调仓)｜第1：{top1['fund_short']}({top1['fund_code']})"
+            action_line = f"• 结论：非调仓日，原基金继续拿着即可（还剩 {days_next} 个交易日调仓）"
         else:
             nearest = rankings[0] if rankings else None
             near_hint = (
-                f"最接近起爆：{nearest['name']}({nearest['symbol']}，现价{nearest['live_price']:.3f})"
+                f"最接近起爆：{nearest['fund_short']}({nearest['fund_code']})"
                 if nearest
                 else "全市场偏弱"
             )
-            title = "【每日ETF分析】5只全弱·今日继续空仓"
-            action_line = f"• 结论：今天5只ETF均未走强，继续空仓不动（{near_hint}）"
+            title = "【每日基金分析】5只全弱·今日继续空仓"
+            action_line = f"• 结论：今天5只基金均未走强，继续空仓不动（{near_hint}）"
 
     rank_parts = []
     for r in rankings[:5]:
         mark = "✓" if r["eligible"] else "×"
-        rank_parts.append(f"#{r['rank']}{r['name']}({r['symbol']}) {r['live_price']:.3f}元/{r['lot_cost']:.0f}一手[{mark}]")
+        rank_parts.append(f"#{r['rank']}{r['fund_short']}({r['fund_code']}) 动量{r['score']:+.2f}[{mark}]")
     rank_line = "• 榜单：" + "｜".join(rank_parts)
-    guard_line = f"• 风控：期间破20日线会提前通知，平时不用盯盘（下轮调仓约 {days_next} 个交易日后）"
+    guard_line = f"• 纪律：C类0申购费，务必持满7天再卖(0赎回费)；破20日线或出买点会当天提醒"
 
     content = "\n".join([action_line, rank_line, guard_line])
     return title, content
