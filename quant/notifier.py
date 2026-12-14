@@ -44,6 +44,9 @@ DEFAULT_MONITOR_SETTINGS: Dict[str, Any] = {
     "cooldown_minutes": 45,
     "only_trading_hours": True,
     "risk_style": "balanced",
+    "monitor_mode": "stock",
+    "rebalance_days": 10,
+    "rebalance_anchor": "2026-12-14",
 }
 
 
@@ -118,6 +121,9 @@ class MonitorStore:
         current["pre_warn_buffer_pct"] = max(0.3, float(current["pre_warn_buffer_pct"]))
         current["stock_surge_alert_pct"] = float(current["stock_surge_alert_pct"])
         current["stock_drop_alert_pct"] = float(current["stock_drop_alert_pct"])
+        current["rebalance_days"] = max(1, min(60, int(current.get("rebalance_days", 10))))
+        current["monitor_mode"] = str(current.get("monitor_mode") or "stock")
+        current["rebalance_anchor"] = str(current.get("rebalance_anchor") or "2026-12-14")
         current["enable_desktop_sound"] = bool(current["enable_desktop_sound"])
         current["only_trading_hours"] = bool(current["only_trading_hours"])
         current["actionable_only"] = bool(current.get("actionable_only", True))

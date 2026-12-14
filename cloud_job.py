@@ -16,6 +16,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from quant.etf_rotation_live import evaluate_etf_rotation
 from quant.monitor import IntradayMonitorService
 from quant.notifier import MonitorStore, dispatch_notification
 from quant.paper_trade import PaperTradingAccount
@@ -92,6 +93,9 @@ def build_temp_services(cfg: dict, db_path: Path):
             "enable_postmarket_push": False,
             "cooldown_minutes": 45,
             "risk_style": cfg.get("risk_style", "balanced"),
+            "monitor_mode": str(cfg.get("mode") or "stock"),
+            "rebalance_days": int(cfg.get("rebalance_days", 10)),
+            "rebalance_anchor": str(cfg.get("rebalance_anchor") or "2026-12-14"),
         }
     )
     return acct, store, IntradayMonitorService(store=store, account=acct)
@@ -103,12 +107,14 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="仅打印不发邮件")
     parser.add_argument("--ignore-heartbeat", action="store_true", help="忽略本机在线状态强制云端巡检")
     parser.add_argument("--ignore-hours", action="store_true", help="忽略交易时段检查")
+    parser.add_argument("--force-push", action="store_true", help="即使非两周调仓日也强制发送一次ETF轮动简报")
     args = parser.parse_args()
 
     cfg = load_cloud_config()
     now_bj = datetime.now(BJ_TZ).replace(tzinfo=None)
     today_str = now_bj.strftime("%Y-%m-%d")
     max_price = float(cfg.get("max_price", 15.0))
+    run_mode = str(cfg.get("mode") or "stock")
 
     if args.task == "intraday" and not args.ignore_hours:
         from quant.realtime import is_a_share_trading_time
@@ -124,11 +130,42 @@ def main() -> None:
         settings = store.get_settings()
 
         if args.task == "premarket":
-            plan = mon.generate_premarket_plan(push=not args.dry_run, now=now_bj)
-            print("=== PREMARKET ===")
-            print(plan["title"])
-            print(plan["content"])
-            print("PUSH:", plan.get("pushed"))
+            if run_mode == "etf_rotation":
+                held_syms = [
+                    str(p["symbol"])
+                    for p in (cfg.get("positions") or [])
+                    if int(p.get("shares", 0)) > 0
+                ]
+                rep = evaluate_etf_rotation(
+                    symbols=cfg.get("watchlist"),
+                    rebalance_days=int(cfg.get("rebalance_days", 10)),
+                    anchor_date=str(cfg.get("rebalance_anchor") or "2026-12-14"),
+                    held_symbols=held_syms,
+                    source="live",
+                    refresh=True,
+                    now=now_bj,
+                )
+                print("=== PREMARKET (5-ETF BIWEEKLY ROTATION) ===")
+                print(
+                    f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
+                    f"is_rebalance_day={rep['is_rebalance_day']} | held_broken={len(rep['held_broken'])}"
+                )
+                print(rep["title"])
+                print(rep["content"])
+                should_push = rep["is_rebalance_day"] or bool(rep["held_broken"]) or args.force_push
+                if should_push and not args.dry_run:
+                    res = dispatch_notification(rep["title"], rep["content"], settings)
+                    print("PUSH:", res)
+                elif should_push and args.dry_run:
+                    print("PUSH: DRY-RUN (would push today)")
+                else:
+                    print("PUSH: SKIPPED (quiet non-rebalance day)")
+            else:
+                plan = mon.generate_premarket_plan(push=not args.dry_run, now=now_bj)
+                print("=== PREMARKET ===")
+                print(plan["title"])
+                print(plan["content"])
+                print("PUSH:", plan.get("pushed"))
 
         elif args.task in ("intraday", "tail"):
             if not args.ignore_heartbeat:
@@ -155,25 +192,56 @@ def main() -> None:
                 print("  PUSHED:", p["title"], "->", p["channels"])
 
         elif args.task == "postmarket":
-            rev = mon.generate_postmarket_review(push=False, now=now_bj)
-            scr = scan_market_opportunities(top_n=3, max_price=max_price, source="live", account=acct)
-            extra_lines = []
-            if scr["top_picks"]:
-                picks_str = "、".join(
-                    f"{p['name']}({p['symbol']} {p['price']:.2f}元/{p['final_score']:.0f}分)"
-                    for p in scr["top_picks"][:3]
+            if run_mode == "etf_rotation":
+                held_syms = [
+                    str(p["symbol"])
+                    for p in (cfg.get("positions") or [])
+                    if int(p.get("shares", 0)) > 0
+                ]
+                rep = evaluate_etf_rotation(
+                    symbols=cfg.get("watchlist"),
+                    rebalance_days=int(cfg.get("rebalance_days", 10)),
+                    anchor_date=str(cfg.get("rebalance_anchor") or "2026-12-14"),
+                    held_symbols=held_syms,
+                    source="live",
+                    refresh=True,
+                    now=now_bj,
                 )
-                extra_lines.append(f"• 全市场≤{max_price:.0f}元强股：{picks_str}")
+                print("=== POSTMARKET (5-ETF RISK CHECK) ===")
+                print(
+                    f"Cycle Day {rep['day_in_cycle']}/{rep['rebalance_days']} | "
+                    f"held_broken={len(rep['held_broken'])}"
+                )
+                print(rep["title"])
+                print(rep["content"])
+                should_push = bool(rep["held_broken"]) or args.force_push
+                if should_push and not args.dry_run:
+                    res = dispatch_notification(rep["title"], rep["content"], settings)
+                    print("PUSH:", res)
+                elif should_push and args.dry_run:
+                    print("PUSH: DRY-RUN (would push today)")
+                else:
+                    print("PUSH: SKIPPED (no held ETF broke MA20)")
             else:
-                extra_lines.append(f"• 全市场≤{max_price:.0f}元今日无达标强股，以防守为主")
+                rev = mon.generate_postmarket_review(push=False, now=now_bj)
+                scr = scan_market_opportunities(top_n=3, max_price=max_price, source="live", account=acct)
+                extra_lines = []
+                if scr["top_picks"]:
+                    picks_str = "、".join(
+                        f"{p['name']}({p['symbol']} {p['price']:.2f}元/{p['final_score']:.0f}分)"
+                        for p in scr["top_picks"][:3]
+                    )
+                    extra_lines.append(f"• 全市场≤{max_price:.0f}元强股：{picks_str}")
+                else:
+                    extra_lines.append(f"• 全市场≤{max_price:.0f}元今日无达标强股，以防守为主")
 
-            final_content = rev["content"] + "\n" + "\n".join(extra_lines)
-            print("=== POSTMARKET ===")
-            print(rev["title"])
-            print(final_content)
-            if not args.dry_run:
-                res = dispatch_notification(rev["title"], final_content, settings)
-                print("PUSH:", res)
+                final_content = rev["content"] + "\n" + "\n".join(extra_lines)
+                print("=== POSTMARKET ===")
+                print(rev["title"])
+                print(final_content)
+                if not args.dry_run:
+                    res = dispatch_notification(rev["title"], final_content, settings)
+                    print("PUSH:", res)
 
 
 if __name__ == "__main__":

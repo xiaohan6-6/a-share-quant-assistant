@@ -355,6 +355,62 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
         self.assertIn("top_picks", rep)
         self.assertIn("user_holdings_mirror", rep)
 
+    def test_biweekly_etf_rotation_schedule_and_quiet_monitor(self):
+        from datetime import datetime
+        from quant.etf_rotation_live import count_trading_days_since, evaluate_etf_rotation
+        from quant.monitor import IntradayMonitorService
+        from quant.notifier import MonitorStore
+
+        dates = pd.bdate_range("2026-12-01", "2027-01-15")
+        # Anchor day -> 0 elapsed -> rebalance day
+        self.assertEqual(count_trading_days_since(dates, "2026-12-14", datetime(2026, 12, 14, 9, 3)), 0)
+        # Next trading day -> 1 elapsed (not rebalance day)
+        self.assertEqual(count_trading_days_since(dates, "2026-12-14", datetime(2026, 12, 15, 9, 3)), 1)
+        # 10 trading days later (Mon 2026-12-28) -> 10 elapsed -> rebalance day
+        self.assertEqual(count_trading_days_since(dates, "2026-12-14", datetime(2026, 12, 28, 9, 3)), 10)
+
+        rep = evaluate_etf_rotation(
+            source="demo",
+            refresh=False,
+            anchor_date="2026-12-14",
+            now=datetime(2026, 12, 14, 9, 3),
+        )
+        self.assertEqual(len(rep["rankings"]), 5)
+        self.assertTrue(rep["is_rebalance_day"])
+        self.assertIn("两周ETF调仓日", rep["title"])
+
+        # In etf_rotation mode with no held positions, intraday monitor must stay silent (no tail_buy/trend_forecast spam)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Path(tmpdir) / "etf_mon.db"
+            acct = PaperTradingAccount(db_path=db, initial_capital=5000.0)
+            acct.set_watchlist(["510300", "518880"])
+            store = MonitorStore(db_path=db)
+            store.save_settings(
+                {
+                    "enable_desktop_sound": False,
+                    "monitor_mode": "etf_rotation",
+                    "enable_premarket_push": False,
+                    "enable_postmarket_push": False,
+                }
+            )
+            mon = IntradayMonitorService(store=store, account=acct)
+            mock_q = {
+                "sh000001": {"symbol": "sh000001", "name": "上证指数", "price": 3200.0, "pct_chg": -2.5, "quote_time": "14:45:00", "open": 3280.0, "high": 3280.0, "low": 3190.0, "prev_close": 3282.0, "source": "mock"},
+                "510300": {"symbol": "510300", "name": "沪深300ETF", "price": 4.20, "pct_chg": 2.4, "quote_time": "14:45:00", "open": 4.10, "high": 4.22, "low": 4.09, "prev_close": 4.10, "source": "mock"},
+                "518880": {"symbol": "518880", "name": "黄金ETF", "price": 7.70, "pct_chg": 1.8, "quote_time": "14:45:00", "open": 7.56, "high": 7.72, "low": 7.55, "prev_close": 7.56, "source": "mock"},
+            }
+            anc = {
+                "510300": {"ma5": 4.10, "ma20": 4.00, "ma60": 3.95, "atr14": 0.06, "ema_bull": 1.0, "prev_close": 4.10},
+                "518880": {"ma5": 7.55, "ma20": 7.30, "ma60": 7.10, "atr14": 0.10, "ema_bull": 1.0, "prev_close": 7.56},
+            }
+            snap = mon.run_once(
+                force_push=False,
+                mock_quotes=mock_q,
+                now=datetime(2026, 12, 15, 14, 45, 0),
+                custom_anchors=anc,
+            )
+            self.assertEqual(len(snap["pushed_now"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

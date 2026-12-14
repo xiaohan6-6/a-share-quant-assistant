@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bs4 import BeautifulSoup
 import requests
 
-from quant.data.universe import get_asset_meta, infer_exchange, normalize_symbol
+from quant.data.universe import get_asset_meta, infer_exchange, is_etf_symbol, normalize_symbol
 
 HEADERS = {
     "User-Agent": (
@@ -217,6 +217,20 @@ def analyze_stock_catalysts(
     """Fetch & score official announcements + news for one A-share stock."""
     code = normalize_symbol(symbol)
     name = stock_name or get_asset_meta(code).name
+    if is_etf_symbol(code) and announcements_override is None and news_override is None:
+        return {
+            "symbol": code,
+            "name": name,
+            "catalyst_score": 0.0,
+            "sentiment_label": "指数ETF·免个股排雷",
+            "veto_buy": False,
+            "veto_reason": "",
+            "bull_tags": [],
+            "bear_tags": [],
+            "highlights": ["场内指数ETF分散持仓，无单个上市公司公告暴雷风险"],
+            "items": [],
+            "strategy_adjustment": compute_catalyst_strategy_adjustment(0.0, False),
+        }
     anns = (
         announcements_override
         if announcements_override is not None

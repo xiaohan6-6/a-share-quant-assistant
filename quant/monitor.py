@@ -634,22 +634,24 @@ class IntradayMonitorService:
         hs300_pct = float(hs300_q.get("pct_chg", 0.0))
 
         # Market sentiment + index-level alerts
+        is_etf_rotation_mode = str(settings.get("monitor_mode") or "stock") == "etf_rotation"
         triggered_alerts: List[Dict[str, Any]] = []
         if sh_pct <= float(settings["index_drop_alert_pct"]) or hs300_pct <= float(settings["index_drop_alert_pct"]):
             market_mood = "大盘急跌 · 高度防守"
-            triggered_alerts.append(
-                {
-                    "key": "market_drop",
-                    "level": "danger",
-                    "symbol": "000001.SH",
-                    "name": "A股大盘",
-                    "title": f"【风险】大盘急跌 上证 {sh_pct:+.2f}%",
-                    "message": (
-                        f"情况：上证 {sh_pct:+.2f}% / 沪深300 {hs300_pct:+.2f}%，大盘明显跳水。\n"
-                        f"建议：暂不新买或抄底，盯紧持仓止损线。"
-                    ),
-                }
-            )
+            if (not is_etf_rotation_mode) or bool(held_map):
+                triggered_alerts.append(
+                    {
+                        "key": "market_drop",
+                        "level": "danger",
+                        "symbol": "000001.SH",
+                        "name": "A股大盘",
+                        "title": f"【风险】大盘急跌 上证 {sh_pct:+.2f}%",
+                        "message": (
+                            f"情况：上证 {sh_pct:+.2f}% / 沪深300 {hs300_pct:+.2f}%，大盘明显跳水。\n"
+                            f"建议：暂不新买或抄底，盯紧持仓止损线。"
+                        ),
+                    }
+                )
         elif sh_pct >= float(settings["index_surge_alert_pct"]):
             market_mood = "大盘强势 · 情绪回暖"
             triggered_alerts.append(
@@ -833,7 +835,11 @@ class IntradayMonitorService:
                         }
                     )
             else:
-                if in_tail and (not cat_veto) and float(adj["position_scale"]) > 0.0 and live_px > ma20 and ema_bull and sh_pct > -1.0:
+                if is_etf_rotation_mode:
+                    status_badge = "ETF多头观察" if live_px > ma20 else "ETF破20日线·观望"
+                    status_level = "ok" if live_px > ma20 else "info"
+                    live_advice = "两周ETF轮动模式：平时安静守候，仅在每10个交易日调仓日或持仓破位时提醒。"
+                elif in_tail and (not cat_veto) and float(adj["position_scale"]) > 0.0 and live_px > ma20 and ema_bull and sh_pct > -1.0:
                     status_badge = "尾盘确认 · 建议关注买点"
                     status_level = "buy"
                     live_advice = f"尾盘站稳 20 日线({ma20:.2f})且{cat_label}、大盘稳定({sh_pct:+.2f}%)，符合开仓条件，止损参考 {stop_loss:.2f}。"
@@ -865,12 +871,11 @@ class IntradayMonitorService:
                         }
                     )
 
-            # Proactive trend-start advance forecast: when clear intraday rise (>=+1.5%) or drop (<=-1.8%) appears,
-            # force-check latest live news/announcements and send one concise buy-below/sell-above plan per half-day.
+            # Proactive trend-start advance forecast (stock mode only; silenced in biweekly ETF rotation mode)
             tf_key = f"trend_forecast:{sym}"
             is_rising_trend = pct_chg >= 1.5 and live_px > ma20 and ema_bull and sh_pct > -1.0
             is_falling_trend = pct_chg <= -1.8
-            if (is_rising_trend or is_falling_trend) and self._can_send(tf_key, 180, cur_dt):
+            if (not is_etf_rotation_mode) and (is_rising_trend or is_falling_trend) and self._can_send(tf_key, 180, cur_dt):
                 if mock_quotes is None:
                     cat_live = self._get_daily_catalyst(sym, stock_name=name, force_refresh=True)
                     adj = cat_live.get("strategy_adjustment") or adj

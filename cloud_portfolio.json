@@ -1,13 +1,10 @@
 {
-  "watchlist": ["600654", "600642", "601668", "600256"],
+  "mode": "etf_rotation",
+  "rebalance_days": 10,
+  "rebalance_anchor": "2026-12-14",
+  "watchlist": ["510300", "510500", "510880", "518880", "513100"],
   "cash": 5.0,
   "max_price": 15.0,
   "risk_style": "balanced",
-  "positions": [
-    {
-      "symbol": "600654",
-      "shares": 100,
-      "avg_cost": 3.05
-    }
-  ]
+  "positions": []
 }
