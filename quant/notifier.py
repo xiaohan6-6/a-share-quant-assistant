@@ -11,7 +11,9 @@ Supported free channels:
 from contextlib import contextmanager
 from datetime import datetime
 from email.header import Header
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+import html as html_lib
 import json
 from pathlib import Path
 import smtplib
@@ -202,12 +204,39 @@ def _send_serverchan(send_key: str, title: str, content: str) -> str:
     raise RuntimeError(f"Server酱返回错误: {data.get('message') or data}")
 
 
+def _build_mobile_html(content: str) -> str:
+    """Render clean, spacious HTML paragraphs so WeChat/QQ Mail never collapses line breaks."""
+    blocks: List[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            blocks.append('<div style="height:10px;"></div>')
+        elif line.startswith("【") and line.endswith("】"):
+            blocks.append(
+                f'<div style="font-weight:700;color:#111827;margin:6px 0 4px 0;font-size:15px;">'
+                f"{html_lib.escape(line)}</div>"
+            )
+        else:
+            blocks.append(
+                f'<div style="color:#374151;line-height:1.75;font-size:14px;margin:2px 0;">'
+                f"{html_lib.escape(line)}</div>"
+            )
+    inner = "".join(blocks)
+    return (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;'
+        'max-width:560px;padding:12px 4px;">'
+        f"{inner}</div>"
+    )
+
+
 def _send_qq_email(sender: str, auth_code: str, receiver: str, title: str, content: str) -> str:
     to_addr = (receiver or sender).strip()
-    msg = MIMEText(content, "plain", "utf-8")
+    msg = MIMEMultipart("alternative")
     msg["From"] = sender.strip()
     msg["To"] = to_addr
     msg["Subject"] = Header(title, "utf-8")
+    msg.attach(MIMEText(content, "plain", "utf-8"))
+    msg.attach(MIMEText(_build_mobile_html(content), "html", "utf-8"))
     with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=12) as server:
         server.login(sender.strip(), auth_code.strip())
         server.sendmail(sender.strip(), [to_addr], msg.as_string())
