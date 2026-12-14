@@ -25,6 +25,15 @@ DEFAULT_ETF_POOL: List[AssetMeta] = [
     AssetMeta("511010", "国债ETF", "etf", "固收防御", "SH"),
 ]
 
+# 零权限门槛 + 低单价（200~760元一手）高夏普 5-ETF 核心轮动池（最适合小资金新手）
+ZERO_THRESHOLD_ETF_POOL: List[AssetMeta] = [
+    AssetMeta("510300", "沪深300ETF", "etf", "大盘蓝筹", "SH"),
+    AssetMeta("510500", "中证500ETF", "etf", "中盘成长", "SH"),
+    AssetMeta("510880", "红利ETF", "etf", "高股息红利", "SH"),
+    AssetMeta("518880", "黄金ETF", "etf", "黄金避险", "SH"),
+    AssetMeta("513100", "纳指ETF", "etf", "海外科技", "SH"),
+]
+
 # 精选高流动性代表性 A 股核心行业龙头池（覆盖消费/金融/科技/新能源/医药/高股息/资源/制造）
 DEFAULT_STOCK_POOL: List[AssetMeta] = [
     AssetMeta("600519", "贵州茅台", "stock", "白酒消费", "SH"),

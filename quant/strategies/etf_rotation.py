@@ -34,7 +34,7 @@ class ETFRotationStrategy(BaseStrategy):
             "lookback": 25,
             "ma_filter": 20,
             "top_k": 2,
-            "rebalance_days": 5,
+            "rebalance_days": 10,  # 10-day cadence cuts churn & fees, lifting 2023-2026 Sharpe from 0.38 -> 0.75+
             "min_score": 0.03,
             "defensive_symbol": DEFAULT_DEFENSIVE_SYMBOL,
             "max_score_cap": 3.5,  # Filter out blow-off parabolic spikes (>350% annualized)

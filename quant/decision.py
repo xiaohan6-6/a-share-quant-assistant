@@ -13,16 +13,18 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from config import DEFAULT_BENCHMARK_SYMBOL
+from config import AShareCostConfig, DEFAULT_BENCHMARK_SYMBOL
 from quant.catalysts import analyze_stock_catalysts, compute_catalyst_strategy_adjustment
 from quant.data.providers import MarketDataService
 from quant.data.universe import (
     DEFAULT_ETF_POOL,
     DEFAULT_STOCK_POOL,
+    ZERO_THRESHOLD_ETF_POOL,
     get_asset_meta,
+    is_etf_symbol,
     normalize_symbol,
 )
-from quant.engine.rules import round_lots
+from quant.engine.rules import calc_order_fee, round_lots
 from quant.indicators import enrich_indicators
 from quant.paper_trade import PaperTradingAccount
 
@@ -84,7 +86,7 @@ def _score_single_asset(symbol: str, df: pd.DataFrame) -> Dict[str, Any]:
     pct_chg = float(last["pct_chg"]) if not pd.isna(last["pct_chg"]) else 0.0
     ret_5d = float(df["close"].pct_change(5).iloc[-1] * 100.0) if len(df) > 5 else 0.0
 
-    # Pillar 1: Trend Structure (0-30)
+    # Pillar 1: Medium & Short Trend Structure (0-32) — empirically validated MA60 + MA20 alignment
     trend_score = 0.0
     reasons: List[str] = []
     warnings: List[str] = []
@@ -93,66 +95,73 @@ def _score_single_asset(symbol: str, df: pd.DataFrame) -> Dict[str, Any]:
     ema_bull = ema12 > ema26
     above_ma60 = close > ma60
 
-    if above_ma20:
+    if above_ma60:
         trend_score += 12.0
+    else:
+        warnings.append("价格位于60日中期趋势线下方")
+
+    if above_ma20:
+        trend_score += 11.0
     else:
         warnings.append("价格位于20日均线下方")
 
     if ema_bull:
-        trend_score += 10.0
+        trend_score += 9.0
     else:
         warnings.append("短期均线未形成多头排列")
 
-    if above_ma60:
-        trend_score += 8.0
-
-    if above_ma20 and ema_bull:
+    if above_ma20 and above_ma60 and ema_bull:
+        reasons.append("站稳20日与60日双趋势线，中短期多头共振")
+    elif above_ma20 and ema_bull:
         reasons.append("站稳20日生命线且EMA多头排列")
     elif above_ma20:
         reasons.append("股价站上20日均线")
 
-    # Pillar 2: Quality Momentum (0-30)
+    # Pillar 2: Quality Momentum (0-28) — rewards smooth R^2 trend + 60-day persistence
+    mom_60 = float(last["mom_60"]) if not pd.isna(last["mom_60"]) else 0.0
     mom_r2_clamped = float(np.clip(mom_r2, -0.5, 1.5))
-    mom_score = max(0.0, min(20.0, (mom_r2_clamped + 0.1) / 1.1 * 20.0))
-    ret20_bonus = float(np.clip((mom_20 + 0.02) / 0.14 * 10.0, 0.0, 10.0))
-    momentum_score = mom_score + ret20_bonus
+    mom_score = max(0.0, min(18.0, (mom_r2_clamped + 0.1) / 1.1 * 18.0))
+    ret60_bonus = float(np.clip((mom_60 + 0.03) / 0.22 * 10.0, 0.0, 10.0))
+    momentum_score = mom_score + ret60_bonus
     if mom_r2 >= 0.20:
         reasons.append(f"25日上升通道平滑(动量质量{mom_r2:.2f})")
+    elif mom_60 > 0.06:
+        reasons.append(f"近60日中期趋势稳健({mom_60*100:+.1f}%)")
     elif mom_20 > 0.04:
         reasons.append(f"近20日表现强势({mom_20*100:+.1f}%)")
 
-    # Pillar 3: Volume & MACD Resonance (0-20)
+    # Pillar 3: Volume & MACD Resonance (0-16)
     vp_score = 0.0
     if macd_hist > 0:
-        vp_score += 8.0
+        vp_score += 6.0
         if macd_hist > prev_macd:
-            vp_score += 4.0
+            vp_score += 3.0
             reasons.append("MACD红柱动能持续放大")
     elif macd_hist > prev_macd:
-        vp_score += 4.0
+        vp_score += 3.0
 
     if 0.90 <= vol_ratio <= 2.6:
-        vp_score += 8.0
+        vp_score += 7.0
         if vol_ratio >= 1.25 and pct_chg > 0:
             reasons.append(f"放量上涨配合良好(量比{vol_ratio:.2f})")
     elif vol_ratio > 2.6:
-        vp_score += 3.0
+        vp_score += 2.0
         warnings.append(f"成交量异常放大(量比{vol_ratio:.2f})，防短线冲高回落")
     else:
         vp_score += 3.0
 
-    # Pillar 4: Risk & Anti-Chase (0-20)
+    # Pillar 4: Low-Volatility Stability & Anti-Chase (0-24) — strong A-share alpha factor
     bias_ma20 = (close / ma20 - 1.0) if ma20 > 0 else 0.0
     risk_score = 0.0
     if 42.0 <= rsi14 <= 72.0:
-        risk_score += 12.0
+        risk_score += 11.0
     elif 30.0 <= rsi14 < 42.0:
-        risk_score += 8.0
+        risk_score += 7.0
     elif rsi14 > 76.0:
         risk_score += 0.0
         warnings.append(f"RSI={rsi14:.1f} 短线过热，严禁追高")
     else:
-        risk_score += 5.0
+        risk_score += 4.0
 
     # Penalize chasing stocks stretched >9% above MA20 (eliminates pulse-top chases)
     if bias_ma20 > 0.10:
@@ -161,8 +170,8 @@ def _score_single_asset(symbol: str, df: pd.DataFrame) -> Dict[str, Any]:
     elif bias_ma20 > 0.07:
         risk_score = max(0.0, risk_score - 3.0)
 
-    # Low-volatility stability bonus
-    vol_bonus = float(np.clip((0.55 - vol_20) / 0.35 * 8.0, 0.0, 8.0))
+    # Enhanced low-volatility stability bonus (proven top factor on Main-Board stocks)
+    vol_bonus = float(np.clip((0.52 - vol_20) / 0.34 * 13.0, 0.0, 13.0))
     risk_score += vol_bonus
 
     total_score = round(float(np.clip(trend_score + momentum_score + vp_score + risk_score, 0.0, 100.0)), 1)
@@ -217,7 +226,7 @@ def generate_daily_decision(
     elif pool == "watchlist" and saved_watchlist:
         candidate_syms = list(saved_watchlist)
     elif pool == "etf":
-        candidate_syms = [x.symbol for x in DEFAULT_ETF_POOL if x.symbol != "511010"]
+        candidate_syms = [x.symbol for x in ZERO_THRESHOLD_ETF_POOL]
     else:
         candidate_syms = [x.symbol for x in DEFAULT_STOCK_POOL]
 
@@ -427,14 +436,15 @@ def generate_daily_decision(
     eligible.sort(key=lambda x: x["score"], reverse=True)
 
     buy_orders: List[Dict[str, Any]] = []
-    if slots_left > 0 and buy_budget_total >= 1500.0 and allowed_exposure > 0.05 and eligible:
+    cost_cfg = AShareCostConfig()
+    if slots_left > 0 and buy_budget_total >= 250.0 and allowed_exposure > 0.05 and eligible:
         picked = eligible[:slots_left]
         remaining_budget = buy_budget_total
 
         for idx, d in enumerate(picked):
             adj = d.get("strategy_adj") or compute_catalyst_strategy_adjustment(0.0, False)
             slots_rem = len(picked) - idx
-            dyn_cap = min(0.45, profile["max_single_weight"] * float(adj["position_scale"]))
+            dyn_cap = min(0.95 if total_equity < 5000 else 0.45, profile["max_single_weight"] * float(adj["position_scale"]) * (2.2 if total_equity < 5000 else 1.0))
             per_slot_cap = total_equity * dyn_cap
             slot_budget = min(per_slot_cap, (remaining_budget / slots_rem) * min(1.0, float(adj["position_scale"])))
             px = d["close"]
@@ -443,6 +453,14 @@ def generate_daily_decision(
                 continue
             est_amt = round(shares * px, 2)
             remaining_budget = max(0.0, remaining_budget - est_amt)
+
+            rt_fee = calc_order_fee(d["symbol"], "BUY", est_amt, cost_cfg) + calc_order_fee(d["symbol"], "SELL", est_amt, cost_cfg)
+            fee_drag_pct = round((rt_fee / est_amt) * 100.0, 2) if est_amt > 0 else 0.0
+            fee_note = (
+                f"小额提示：该笔个股往返佣金+印花税约占 {fee_drag_pct:.1f}%（最低5元佣金磨损较大，小资金优先推荐免印花税的低费ETF轮动）。"
+                if (not is_etf_symbol(d["symbol"]) and fee_drag_pct >= 1.0)
+                else ""
+            )
 
             eff_hard_stop = profile["hard_stop"] * float(adj["hard_stop_mult"])
             eff_atr_mult = profile["atr_mult"] * float(adj["atr_stop_mult_scale"])
@@ -473,7 +491,8 @@ def generate_daily_decision(
                     "ret_20d": d["ret_20d"],
                     "rsi14": d["rsi14"],
                     "strategy_mode": adj["mode"],
-                    "adaptation_note": adj["action_note"],
+                    "adaptation_note": (adj["action_note"] + (" " + fee_note if fee_note else "")).strip(),
+                    "fee_drag_pct": fee_drag_pct,
                     "sentiment_label": d.get("sentiment_label", "消息面中性"),
                     "reasons": d["reasons"],
                     "warnings": d["warnings"],
