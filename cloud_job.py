@@ -102,12 +102,21 @@ def main() -> None:
     parser.add_argument("task", choices=["premarket", "intraday", "tail", "postmarket"])
     parser.add_argument("--dry-run", action="store_true", help="仅打印不发邮件")
     parser.add_argument("--ignore-heartbeat", action="store_true", help="忽略本机在线状态强制云端巡检")
+    parser.add_argument("--ignore-hours", action="store_true", help="忽略交易时段检查")
     args = parser.parse_args()
 
     cfg = load_cloud_config()
     now_bj = datetime.now(BJ_TZ).replace(tzinfo=None)
     today_str = now_bj.strftime("%Y-%m-%d")
     max_price = float(cfg.get("max_price", 15.0))
+
+    if args.task == "intraday" and not args.ignore_hours:
+        from quant.realtime import is_a_share_trading_time
+
+        in_sess, label = is_a_share_trading_time(now_bj)
+        if not in_sess:
+            print(f"=== CLOUD INTRADAY SKIPPED ({now_bj.strftime('%H:%M:%S')} BJ: {label}) ===")
+            return
 
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "cloud_quant.db"
