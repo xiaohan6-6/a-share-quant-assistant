@@ -40,6 +40,7 @@ ACTIONABLE_KEY_PREFIXES = (
     "tail_sell:",
     "tail_buy:",
     "catalyst_veto:",
+    "trend_forecast:",
     "market_drop",
     "premarket:",
     "postmarket:",
@@ -362,39 +363,35 @@ class IntradayMonitorService:
             }
             items.append(item)
 
-            # Ultra-concise 3-4 line summary for WeChat/email lock-screen readability
-            if adj.get("force_exit_if_held"):
-                short_action = "重大利空，开盘逢高卖出避险，勿加仓"
-            elif is_held:
-                short_action = (
-                    "不加仓，逢反弹减仓落袋"
-                    if float(adj["position_scale"]) < 0.8
-                    else "按止损/止盈位持有，不下跌补仓"
-                )
-            elif c > ma20 and ema_bull:
-                short_action = f"回踩 {support_low:.2f}~{support_high:.2f} 企稳或尾盘站稳可买"
-            else:
-                short_action = f"趋势偏弱，先观望，站稳 {ma20:.2f} 再看"
-
-            short_state = "多头" if (c > ma20 and ema_bull) else "偏弱"
             # Concise intraday directional outlook
             if adj.get("force_exit_if_held"):
-                outlook = "偏空承压（利空排雷）"
+                outlook = "偏空承压"
             elif c > ma20 and ema_bull and float(cat_info.get("catalyst_score", 0.0)) >= 2.0:
-                outlook = "偏多上行概率较高"
+                outlook = "偏多走强"
             elif c > ma20 and ema_bull and float(cat_info.get("catalyst_score", 0.0)) <= -3.0:
-                outlook = "震荡分化（上方抛压偏重）"
+                outlook = "震荡分化"
             elif c > ma20:
-                outlook = "多空拉锯震荡"
+                outlook = "多空震荡"
             else:
-                outlook = "弱势寻底概率较大"
+                outlook = "偏弱整理"
+
+            # Ultra-concise 4-line summary with explicit buy-below / sell-above / stop prices
+            buy_below_px = round(max(ma20 * 1.005, min(c * 0.985, ma5)), 2)
+            if adj.get("force_exit_if_held") or float(adj["position_scale"]) <= 0.0:
+                buy_line = "重大利空，今日禁买/禁补仓"
+            elif is_held and float(adj["position_scale"]) < 0.8:
+                buy_line = "偏空防御期不加仓，逢反弹先减仓"
+            elif c > ma20 and ema_bull:
+                buy_line = f"回踩跌到 {buy_below_px:.2f} 以下企稳可低吸（勿追高）"
+            else:
+                buy_line = f"偏弱不抄底，等重新站稳 {ma20:.2f} 上方再看"
 
             lines.extend(
                 [
-                    f"{meta.name}({sym}) 昨收{c:.2f}｜研判：{outlook}",
-                    f"• 涨到 {tp1:.2f} 减仓，{tp2:.2f} 止盈",
-                    f"• 跌破 {stop_sell:.2f} 止损（尾盘破{ma20:.2f}离场）",
-                    f"• 建议：{short_action}",
+                    f"{meta.name}({sym}) 昨收{c:.2f}｜{outlook}｜{cat_info['sentiment_label']}",
+                    f"• 买点：{buy_line}",
+                    f"• 卖点：涨到 {tp1:.2f} 以上减仓，{tp2:.2f} 止盈",
+                    f"• 止损：跌破 {stop_sell:.2f} 果断卖（尾盘破{ma20:.2f}离场）",
                     "",
                 ]
             )
@@ -867,6 +864,53 @@ class IntradayMonitorService:
                             "message": f"{name}({sym}) 盘中走强，建议等 14:40 后确认是否买进。",
                         }
                     )
+
+            # Proactive trend-start advance forecast: when clear intraday rise (>=+1.5%) or drop (<=-1.8%) appears,
+            # force-check latest live news/announcements and send one concise buy-below/sell-above plan per half-day.
+            tf_key = f"trend_forecast:{sym}"
+            is_rising_trend = pct_chg >= 1.5 and live_px > ma20 and ema_bull and sh_pct > -1.0
+            is_falling_trend = pct_chg <= -1.8
+            if (is_rising_trend or is_falling_trend) and self._can_send(tf_key, 180, cur_dt):
+                if mock_quotes is None:
+                    cat_live = self._get_daily_catalyst(sym, stock_name=name, force_refresh=True)
+                    adj = cat_live.get("strategy_adjustment") or adj
+                    cat_label = str(cat_live.get("sentiment_label") or cat_label)
+                    cat_veto = bool(cat_live.get("veto_buy", False))
+                    eff_hard_stop = profile["hard_stop"] * float(adj["hard_stop_mult"])
+                    eff_atr_mult = profile["atr_mult"] * float(adj["atr_stop_mult_scale"])
+                    tp_scale = float(adj["take_profit_scale"])
+                    if is_held:
+                        stop_loss = round(max(avg_cost * (1.0 - eff_hard_stop), float(q["prev_close"]) - eff_atr_mult * atr14), 2)
+                        take_profit = round(max(avg_cost * (1.0 + 0.12 * tp_scale), float(q["prev_close"]) + 2.8 * tp_scale * atr14), 2)
+                    else:
+                        stop_loss = round(max(live_px * (1.0 - eff_hard_stop), live_px - eff_atr_mult * atr14), 2)
+                        take_profit = round(max(live_px * (1.0 + 0.10 * tp_scale), live_px + 3.0 * tp_scale * atr14), 2)
+
+                buy_below = round(max(ma20 * 1.005, min(live_px * 0.985, ma5)), 2)
+                if cat_veto or float(adj["position_scale"]) <= 0.0:
+                    tf_buy = "检测到重大利空，严禁买进或补仓"
+                elif is_falling_trend and (live_px < ma20 or float(adj["position_scale"]) < 0.8):
+                    tf_buy = f"走弱且消息面{cat_label}，暂不抄底，等站稳 {max(ma20, ma5):.2f} 再看"
+                elif is_falling_trend:
+                    tf_buy = f"无利空健康回踩，跌到 {buy_below:.2f} 附近企稳可低吸（破 {ma20:.2f} 放弃）"
+                else:
+                    tf_buy = f"回踩跌到 {buy_below:.2f} 以下可分批买进（勿追高）"
+
+                dir_tag = "走强" if is_rising_trend else "走弱"
+                triggered_alerts.append(
+                    {
+                        "key": tf_key,
+                        "level": "buy" if is_rising_trend else "warn",
+                        "symbol": sym,
+                        "name": name,
+                        "title": f"【趋势预判】{name}({sym}) {dir_tag}({pct_chg:+.1f}%)｜{cat_label}",
+                        "message": (
+                            f"情况：现价 {live_px:.2f}（{pct_chg:+.2f}%），实时核查消息面为「{cat_label}」，大盘 {sh_pct:+.2f}%。\n"
+                            f"• 买点：{tf_buy}\n"
+                            f"• 卖点：涨到 {take_profit:.2f} 以上分批卖｜跌破 {stop_loss:.2f} 止损"
+                        ),
+                    }
+                )
 
             # Secondary sharp-move alerts (filtered out when actionable_only=True)
             if pct_chg <= drop_th:
