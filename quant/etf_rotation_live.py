@@ -319,24 +319,37 @@ def evaluate_etf_rotation(
     held_items = [r for r in rankings if r["is_held"]]
     held_broken = [r for r in held_items if not r["live_above_ma20"]]
 
-    # Compute exact actionable SELL / LOCKED-HOLD / HOLD / BUY lists with ZERO contradiction:
-    # - A fund held < 7 calendar days is NEVER placed in `sell_actions` (unless catastrophic > -8% crash)
-    #   so we never contradict ourselves by saying "Sell today, actually wait 7 days".
+    # Compute exact actionable SELL / HOLD / BUY lists with flexible <7-day cost-benefit judgment:
+    # - Held >= 7 days (0% fee): exit normally on MA20 break, confirmed bad news, panic drop, or rebalance drop-out.
+    # - Held < 7 days (1.5% fee): ONLY trigger emergency early sell when trend + news clearly deteriorate
+    #   enough that continuing to hold risks losing much more than the 1.5% penalty:
+    #   (1) broke >1.5% below MA20, OR (2) severe bad news + intraday drop <= -2.0%, OR (3) market crash + sector drop <= -2.5%.
     sell_actions: List[Dict[str, Any]] = []
     hold_actions: List[Dict[str, Any]] = []
     for r in held_items:
+        cur_pct = float(r.get("pct_chg", 0.0))
+        bias20_pct = float(r.get("bias20_pct", 0.0))
+        news_sc = float(r.get("news_score", 0.0))
+
         need_exit_ma = not r["live_above_ma20"]
-        need_exit_news = bool(r.get("news_exit_warn", False))
-        need_exit_panic = (sh_pct <= -1.8) and (float(r.get("pct_chg", 0.0)) <= -2.0)
+        # Confirm bad news with actual price weakness (or extreme <= -7.0 black swan) to avoid headline noise
+        need_exit_news = bool(r.get("news_exit_warn", False)) and (cur_pct <= -1.2 or news_sc <= -7.0)
+        need_exit_panic = (sh_pct <= -1.8) and (cur_pct <= -2.0)
         need_exit_rotate = is_rebalance_day and (r["symbol"] not in target_syms)
         wants_exit = need_exit_ma or need_exit_news or need_exit_panic or need_exit_rotate
         can_sell_free = r["held_days"] >= 7
 
+        # Flexible <7-day emergency exit when expected further loss clearly outweighs 1.5% penalty
+        severe_break = bias20_pct <= -1.5
+        severe_news_drop = (bool(r.get("news_exit_warn", False)) and cur_pct <= -2.0) or (news_sc <= -7.5)
+        severe_crash = (cur_pct <= -3.5) or (sh_pct <= -1.8 and cur_pct <= -2.5)
+        emergency_early_sell = severe_break or severe_news_drop or severe_crash
+
         if wants_exit and can_sell_free:
             if need_exit_news:
-                reason = f"突发重大利空（{r['news_label']}），不等破20日线提前避险"
+                reason = f"突发重大利空且盘面走弱（{r['news_label']}），不等破20日线提前避险"
             elif need_exit_panic:
-                reason = f"大盘跳水({sh_pct:+.2f}%)且板块急跌({r['pct_chg']:+.2f}%)，提前撤退避险"
+                reason = f"大盘跳水({sh_pct:+.2f}%)且板块急跌({cur_pct:+.2f}%)，提前撤退避险"
             elif need_exit_ma:
                 reason = "跌破20日生命线触发止损"
             else:
@@ -349,20 +362,37 @@ def evaluate_etf_rotation(
                     "fee_note": f"已持满{r['held_days']}天（0赎回费），今天15:00前直接卖出",
                 }
             )
+        elif (not can_sell_free) and emergency_early_sell:
+            if severe_news_drop:
+                reason = f"突发重大利空且同步下跌({cur_pct:+.2f}%)，继续持有大概率继续亏钱"
+            elif severe_crash:
+                reason = f"盘面急跌({cur_pct:+.2f}%)，继续持有风险远超1.5%赎回费"
+            else:
+                reason = f"已明显跌破20日生命线({bias20_pct:+.1f}%)，趋势转坏"
+            sell_actions.append(
+                {
+                    **r,
+                    "sell_reason": reason,
+                    "can_sell_free": False,
+                    "fee_note": f"虽未满7天(已持{r['held_days']}天，需付1.5%赎回费)，但继续拿可能亏更多，建议今天15:00前果断止损卖出",
+                }
+            )
         elif wants_exit and (not can_sell_free):
             left_days = max(1, 7 - int(r["held_days"]))
             hold_actions.append(
                 {
                     **r,
-                    "hold_status": f"暂时不动（走势略弱，但才持{r['held_days']}天，现在卖要扣1.5%罚金，等满7天/还差{left_days}天再看）",
+                    "hold_status": f"暂时不动（仅小幅走弱，不值得白交1.5%罚金；先拿着等满7天/还差{left_days}天再决定）",
                     "weak_locked": True,
                 }
             )
         else:
+            left_days = max(0, 7 - int(r["held_days"]))
+            fee_hint = "已满7天0赎回费" if can_sell_free else f"还差{left_days}天免赎回费"
             hold_actions.append(
                 {
                     **r,
-                    "hold_status": "继续拿着（站稳20日线，状态安全）",
+                    "hold_status": f"继续拿着（稳站20日线+{bias20_pct:.1f}%，趋势健康｜{fee_hint}）",
                     "weak_locked": False,
                 }
             )
@@ -433,8 +463,10 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
         )
     elif sell_actions:
         s_names = "、".join(f"{s['fund_short']}({s['fund_code']})" for s in sell_actions)
+        any_early = any(not s.get("can_sell_free", True) for s in sell_actions)
         title = f"【今日卖基金】{s_names}"
-        cmd_line = f"今天 15:00 前：卖出 {s_names}（已满7天，0赎回费），今天不买新基金。"
+        fee_phrase = "宁付1.5%赎回费也要提前止损避险" if any_early else "已满7天，0赎回费"
+        cmd_line = f"今天 15:00 前：卖出 {s_names}（{fee_phrase}），今天不买新基金。"
     elif buy_actions:
         b_names = "、".join(f"{b['fund_short']}({b['fund_code']})" for b in buy_actions[:2])
         title = f"【今日买基金】{b_names}"
