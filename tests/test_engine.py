@@ -271,14 +271,17 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
             self.assertEqual(len(snap4["pushed_now"]), 0)
 
     def test_monitor_flask_endpoints(self):
+        from unittest.mock import patch
+
         app = create_app()
         client = app.test_client()
-        r_set = client.get("/api/monitor/settings")
-        self.assertEqual(r_set.status_code, 200)
-        self.assertTrue(r_set.get_json()["ok"])
-        r_st = client.get("/api/monitor/status")
-        self.assertEqual(r_st.status_code, 200)
-        self.assertTrue(r_st.get_json()["ok"])
+        with patch("quant.monitor.dispatch_notification", return_value={"results": {}, "sent_ok": [], "summary": "mock"}):
+            r_set = client.get("/api/monitor/settings")
+            self.assertEqual(r_set.status_code, 200)
+            self.assertTrue(r_set.get_json()["ok"])
+            r_st = client.get("/api/monitor/status")
+            self.assertEqual(r_st.status_code, 200)
+            self.assertTrue(r_st.get_json()["ok"])
 
     def test_overfitting_audit_module(self):
         from quant.audit import run_overfitting_audit

@@ -634,7 +634,10 @@ class IntradayMonitorService:
         hs300_pct = float(hs300_q.get("pct_chg", 0.0))
 
         # Market sentiment + index-level alerts
-        is_etf_rotation_mode = str(settings.get("monitor_mode") or "stock") == "etf_rotation"
+        is_etf_rotation_mode = str(settings.get("monitor_mode") or "stock") in (
+            "etf_rotation",
+            "sector_fund_rotation",
+        )
         triggered_alerts: List[Dict[str, Any]] = []
         if sh_pct <= float(settings["index_drop_alert_pct"]) or hs300_pct <= float(settings["index_drop_alert_pct"]):
             market_mood = "大盘急跌 · 高度防守"
