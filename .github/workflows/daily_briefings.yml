@@ -1,11 +1,11 @@
-name: Daily 14:35 Fund Briefing
+name: Daily 14:30 Fund Briefing
 
 on:
   schedule:
-    # Dual-slot staggered schedule (Mon-Fri 14:18 BJ + 14:38 BJ backup) with automatic deduplication:
-    # Even if GitHub delays or drops the first slot, the second slot delivers before Alipay's 15:00 cutoff.
-    - cron: "18 6 * * 1-5"
-    - cron: "38 6 * * 1-5"
+    # Dual-slot staggered schedule (Mon-Fri 14:12 BJ + 14:26 BJ) with automatic deduplication:
+    # Even with 5-10 min GitHub Actions queueing, delivers around 14:20-14:32 BJ well before 15:00 cutoff.
+    - cron: "12 6 * * 1-5"
+    - cron: "26 6 * * 1-5"
   workflow_dispatch:
     inputs:
       task:
@@ -44,7 +44,7 @@ jobs:
           restore-keys: |
             fund-push-state-
 
-      - name: Run daily 11-sector fund analysis & push (deduplicated)
+      - name: Run daily 14:30 11-sector fund analysis & push (deduplicated)
         env:
           QQ_EMAIL: ${{ secrets.QQ_EMAIL }}
           QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}

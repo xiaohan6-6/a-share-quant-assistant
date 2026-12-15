@@ -22,19 +22,19 @@ HEADERS = {
     )
 }
 
-# Keywords linking live finance headlines to each of the 11 fund sectors
+# Tightened topic keywords (matched ONLY against headline lead / first 65 chars to eliminate false positives)
 SECTOR_KEYWORDS: Dict[str, str] = {
-    "512480": r"半导体|芯片|光刻机|晶圆|集成电路|存储芯片|封测|国产替代|GPU",
-    "515880": r"算力|光模块|CPO|通信|人工智能|AI模型|大模型|数据中心|液冷|光通信|服务器",
-    "159928": r"大消费|促消费|消费补贴|以旧换新|白酒|食品饮料|社零|零售|免税|内需|餐饮",
-    "512010": r"医药|创新药|医疗|医保|集采|生物医药|CXO|临床|获批上市|医疗器械",
-    "512660": r"军工|国防|航天|商业航天|无人机|卫星|大飞机|低空经济|舰船",
-    "512400": r"有色金属|铜价|铜产量|电解铝|稀土|锂矿|碳酸锂|钴|镍|钨|大宗商品",
+    "512480": r"半导体|芯片|光刻机|晶圆|集成电路|存储芯片|封测|国产芯片|GPU",
+    "515880": r"算力|光模块|CPO|光通信|通信设备|人工智能|AI芯片|AI算力|大模型|数据中心|液冷|AI服务器",
+    "159928": r"大消费|促消费|消费补贴|以旧换新|白酒|食品饮料|乳业|社零|商贸零售|免税店|消费股|餐饮消费",
+    "512010": r"医药|创新药|医疗|医保|集采|生物医药|CXO|临床试验|获批上市|医疗器械",
+    "512660": r"军工|国防|航天|商业航天|无人机|卫星互联网|大飞机|低空经济|军舰",
+    "512400": r"有色金属|铜价|铜产量|电解铝|稀土|锂矿|碳酸锂|钴价|镍价|钨价|黄金矿业",
     "516160": r"新能源|光伏|储能|锂电池|固态电池|风电|新能源汽车|电动车|充电桩|绿电",
-    "512880": r"券商|证券公司|资本市场|并购重组|两融|成交额|IPO|印花税|证监会",
-    "510880": r"红利|高股息|分红|央企|市值管理|国有大行|公用事业|电力|煤炭",
-    "518880": r"黄金|金价|现货黄金|COMEX黄金|央行购金|避险情绪",
-    "513100": r"纳斯达克|纳指|美股|标普|英伟达|苹果|微软|特斯拉|美联储|美债",
+    "512880": r"券商|证券公司|资本市场|并购重组|两融余额|A股成交额|IPO|印花税|证监会",
+    "510880": r"红利指数|高股息|现金分红|央企估值|市值管理|国有大行|公用事业|电力股|煤炭股",
+    "518880": r"黄金|金价|现货黄金|COMEX黄金|央行购金|金饰",
+    "513100": r"纳斯达克|纳指|美股科技|标普500|英伟达|苹果公司|微软|特斯拉|美联储",
 }
 
 MACRO_KEYWORDS = r"A股|沪指|上证|创业板|央行|降准|降息|LPR|社融|GDP|CPI|PMI|关税|财政|政策|汇率|人民币"
@@ -175,22 +175,26 @@ def analyze_sector_catalysts(
         txt = str(h.get("text") or "")
         if not txt:
             continue
-        pts, tag = _score_headline_sentiment(txt)
+        # Match ONLY on the actual headline/topic lead (bracketed title or first 65 chars)
+        # so buried passing mentions in multi-topic digests never cause false alerts!
+        m_title = re.match(r"^【([^】]{2,60})】", txt)
+        lead_text = m_title.group(1) if m_title else txt[:65]
+        pts, tag = _score_headline_sentiment(lead_text)
         if pts == 0.0:
             continue
 
-        if re.search(MACRO_KEYWORDS, txt):
+        if re.search(MACRO_KEYWORDS, lead_text):
             macro_score += pts * 0.5
-            macro_hits.append({"text": txt[:64], "score": pts, "tag": tag, "time": h.get("time", "")})
+            macro_hits.append({"text": lead_text[:64], "score": pts, "tag": tag, "time": h.get("time", "")})
 
         for sym in target_syms:
             kw = SECTOR_KEYWORDS.get(sym)
-            if kw and re.search(kw, txt):
+            if kw and re.search(kw, lead_text):
                 rec = sector_map[sym]
                 rec["score"] += pts
                 if tag and tag not in rec["tags"]:
                     rec["tags"].append(tag)
-                rec["hits"].append({"text": txt[:64], "score": pts, "tag": tag, "time": h.get("time", "")})
+                rec["hits"].append({"text": lead_text[:64], "score": pts, "tag": tag, "time": h.get("time", "")})
 
     # Finalize per-sector classifications
     for sym, rec in sector_map.items():

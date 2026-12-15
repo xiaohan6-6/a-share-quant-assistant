@@ -104,6 +104,7 @@ def _parse_held_positions(
             "buy_date": buy_date_str,
             "held_days": held_days,
             "amount": float(h.get("amount") or 0.0),
+            "entry_etf_price": float(h.get("entry_etf_price") or 0.0),
         }
     return out
 
@@ -256,6 +257,26 @@ def evaluate_etf_rotation(
 
         feeder = FUND_FEEDER_MAP.get(sym) or {}
         held_rec = held_info_map.get(sym)
+
+        # Compute estimated cumulative P&L and peak pullback since buy_date for held funds
+        entry_px = float(held_rec.get("entry_etf_price", 0.0)) if held_rec else 0.0
+        buy_date_str = str(held_rec.get("buy_date", "")) if held_rec else ""
+        if held_rec and entry_px <= 0 and buy_date_str:
+            # Infer entry close from history if not explicitly recorded
+            sub_entry = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
+            if len(sub_entry) > 0:
+                entry_px = float(sub_entry.iloc[0])
+        est_pnl_pct = round(((live_px / entry_px) - 1.0) * 100.0, 2) if (held_rec and entry_px > 0) else 0.0
+        peak_since_buy = entry_px
+        if held_rec and buy_date_str:
+            sub_since = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
+            if len(sub_since) > 0:
+                peak_since_buy = max(entry_px, float(sub_since.max()), live_px)
+        max_gain_pct = round(((peak_since_buy / entry_px) - 1.0) * 100.0, 2) if (held_rec and entry_px > 0) else 0.0
+        pullback_from_peak_pct = (
+            round(((live_px / peak_since_buy) - 1.0) * 100.0, 2) if (held_rec and peak_since_buy > 0) else 0.0
+        )
+
         rankings.append(
             {
                 "symbol": sym,
@@ -288,8 +309,12 @@ def evaluate_etf_rotation(
                 "eligible": eligible,
                 "is_held": held_rec is not None,
                 "held_days": held_rec["held_days"] if held_rec else 0,
-                "buy_date": held_rec["buy_date"] if held_rec else "",
+                "buy_date": buy_date_str,
                 "held_amount": held_rec["amount"] if held_rec else 0.0,
+                "entry_etf_price": round(entry_px, 3),
+                "est_pnl_pct": est_pnl_pct,
+                "max_gain_pct": max_gain_pct,
+                "pullback_from_peak_pct": pullback_from_peak_pct,
                 "status": status,
                 "last_bar_date": last_bar_date,
             }
@@ -299,8 +324,13 @@ def evaluate_etf_rotation(
     for idx, item in enumerate(rankings, start=1):
         item["rank"] = idx
 
+    # Market breadth shield: count how many of the 11 sectors are above MA20
+    breadth_above_ma20 = sum(1 for r in rankings if r["live_above_ma20"])
+    weak_market_shield = breadth_above_ma20 <= 2
+    effective_top_k = 1 if weak_market_shield else max(1, int(top_k))
+
     eligible_picks = [r for r in rankings if r["eligible"]]
-    target_picks = eligible_picks[: max(1, int(top_k))]
+    target_picks = eligible_picks[:effective_top_k]
     target_syms = {r["symbol"] for r in target_picks}
     top1 = target_picks[0] if len(target_picks) >= 1 else None
     top2 = target_picks[:2]
@@ -319,37 +349,42 @@ def evaluate_etf_rotation(
     held_items = [r for r in rankings if r["is_held"]]
     held_broken = [r for r in held_items if not r["live_above_ma20"]]
 
-    # Compute exact actionable SELL / HOLD / BUY lists with flexible <7-day cost-benefit judgment:
-    # - Held >= 7 days (0% fee): exit normally on MA20 break, confirmed bad news, panic drop, or rebalance drop-out.
-    # - Held < 7 days (1.5% fee): ONLY trigger emergency early sell when trend + news clearly deteriorate
-    #   enough that continuing to hold risks losing much more than the 1.5% penalty:
-    #   (1) broke >1.5% below MA20, OR (2) severe bad news + intraday drop <= -2.0%, OR (3) market crash + sector drop <= -2.5%.
+    # Compute exact actionable SELL / HOLD / BUY lists with:
+    # 1) Flexible <7-day cost-benefit stop-loss (cumulative bleed <= -4.5%, MA20 break <= -1.5%,
+    #    confirmed severe bad news, or sudden crash <= -3.0% -> exit NOW even with 1.5% fee!)
+    # 2) Trailing take-profit (>= +12% peak then >= -5% pullback) & partial profit-taking alert (>= +15%)
     sell_actions: List[Dict[str, Any]] = []
     hold_actions: List[Dict[str, Any]] = []
     for r in held_items:
         cur_pct = float(r.get("pct_chg", 0.0))
         bias20_pct = float(r.get("bias20_pct", 0.0))
         news_sc = float(r.get("news_score", 0.0))
+        est_pnl = float(r.get("est_pnl_pct", 0.0))
+        max_gain = float(r.get("max_gain_pct", 0.0))
+        pb_peak = float(r.get("pullback_from_peak_pct", 0.0))
 
         need_exit_ma = not r["live_above_ma20"]
-        # Confirm bad news with actual price weakness (or extreme <= -7.0 black swan) to avoid headline noise
         need_exit_news = bool(r.get("news_exit_warn", False)) and (cur_pct <= -1.2 or news_sc <= -7.0)
         need_exit_panic = (sh_pct <= -1.8) and (cur_pct <= -2.0)
+        need_exit_trail = (max_gain >= 12.0) and (pb_peak <= -5.0)
         need_exit_rotate = is_rebalance_day and (r["symbol"] not in target_syms)
-        wants_exit = need_exit_ma or need_exit_news or need_exit_panic or need_exit_rotate
+        wants_exit = need_exit_ma or need_exit_news or need_exit_panic or need_exit_trail or need_exit_rotate
         can_sell_free = r["held_days"] >= 7
 
-        # Flexible <7-day emergency exit when expected further loss clearly outweighs 1.5% penalty
+        # Flexible <7-day emergency exit: whenever real downside risk clearly exceeds 1.5% fee
+        severe_bleed = (est_pnl <= -4.5) and (cur_pct < 0.0)
         severe_break = bias20_pct <= -1.5
-        severe_news_drop = (bool(r.get("news_exit_warn", False)) and cur_pct <= -2.0) or (news_sc <= -7.5)
-        severe_crash = (cur_pct <= -3.5) or (sh_pct <= -1.8 and cur_pct <= -2.5)
-        emergency_early_sell = severe_break or severe_news_drop or severe_crash
+        severe_news_drop = (bool(r.get("news_exit_warn", False)) and cur_pct <= -1.5) or (news_sc <= -7.5)
+        severe_crash = (cur_pct <= -3.0) or (sh_pct <= -1.8 and cur_pct <= -2.0)
+        emergency_early_sell = severe_bleed or severe_break or severe_news_drop or severe_crash
 
         if wants_exit and can_sell_free:
             if need_exit_news:
                 reason = f"突发重大利空且盘面走弱（{r['news_label']}），不等破20日线提前避险"
             elif need_exit_panic:
                 reason = f"大盘跳水({sh_pct:+.2f}%)且板块急跌({cur_pct:+.2f}%)，提前撤退避险"
+            elif need_exit_trail:
+                reason = f"最高曾浮盈+{max_gain:.1f}%、现从高点回撤{pb_peak:.1f}%，触发移动止盈落袋"
             elif need_exit_ma:
                 reason = "跌破20日生命线触发止损"
             else:
@@ -365,10 +400,12 @@ def evaluate_etf_rotation(
         elif (not can_sell_free) and emergency_early_sell:
             if severe_news_drop:
                 reason = f"突发重大利空且同步下跌({cur_pct:+.2f}%)，继续持有大概率继续亏钱"
+            elif severe_bleed:
+                reason = f"买入以来累计浮亏已达{est_pnl:+.1f}%且仍在下跌，继续拿可能越套越深"
             elif severe_crash:
                 reason = f"盘面急跌({cur_pct:+.2f}%)，继续持有风险远超1.5%赎回费"
             else:
-                reason = f"已明显跌破20日生命线({bias20_pct:+.1f}%)，趋势转坏"
+                reason = f"已明显跌破20日生命线({bias20_pct:+.1f}%)，中期趋势转坏"
             sell_actions.append(
                 {
                     **r,
@@ -382,29 +419,36 @@ def evaluate_etf_rotation(
             hold_actions.append(
                 {
                     **r,
-                    "hold_status": f"暂时不动（仅小幅走弱，不值得白交1.5%罚金；先拿着等满7天/还差{left_days}天再决定）",
+                    "hold_status": f"暂时观察不卖（小幅走弱，累计约{est_pnl:+.1f}%，未达提前割肉线；还差{left_days}天免赎回费）",
                     "weak_locked": True,
                 }
             )
         else:
             left_days = max(0, 7 - int(r["held_days"]))
             fee_hint = "已满7天0赎回费" if can_sell_free else f"还差{left_days}天免赎回费"
+            tp_hint = (
+                f"｜已浮盈{est_pnl:+.1f}%，可考虑先卖一半落袋！"
+                if (can_sell_free and est_pnl >= 15.0)
+                else ""
+            )
             hold_actions.append(
                 {
                     **r,
-                    "hold_status": f"继续拿着（稳站20日线+{bias20_pct:.1f}%，趋势健康｜{fee_hint}）",
+                    "hold_status": f"继续拿着（稳站20日线+{bias20_pct:.1f}%，估盈亏{est_pnl:+.1f}%｜{fee_hint}{tp_hint}）",
                     "weak_locked": False,
                 }
             )
 
-    # New funds to buy: fill open slots (up to top_k) from clean, non-bearish target_picks not already held
-    open_slots = max(0, int(top_k) - len(hold_actions))
+    # New funds to buy: fill open slots (up to effective_top_k) from clean, non-bearish target_picks not already held
+    open_slots = max(0, effective_top_k - len(hold_actions))
     per_slot_budget = round(float(budget) / max(1, int(top_k)), 0)
+    invested_total = sum(float(h.get("held_amount", 0.0)) for h in hold_actions)
+    remaining_cash = max(0.0, float(budget) - invested_total)
     buy_actions: List[Dict[str, Any]] = []
-    if open_slots > 0 and (is_rebalance_day or len(held_items) < int(top_k) or bool(sell_actions)):
+    if open_slots > 0 and (is_rebalance_day or len(held_items) < effective_top_k or bool(sell_actions)):
         for r in target_picks:
             if not r["is_held"] and len(buy_actions) < open_slots:
-                buy_actions.append({**r, "suggested_amount": per_slot_budget})
+                buy_actions.append({**r, "suggested_amount": min(per_slot_budget, remaining_cash or per_slot_budget)})
 
     empty_entry_ready = (len(held_items) == 0) and (len(eligible_picks) > 0)
 
@@ -420,6 +464,10 @@ def evaluate_etf_rotation(
         "rebalance_days": rebal,
         "top_k": int(top_k),
         "budget": float(budget),
+        "invested_total": round(invested_total, 2),
+        "remaining_cash": round(remaining_cash, 2),
+        "breadth_above_ma20": breadth_above_ma20,
+        "weak_market_shield": weak_market_shield,
         "per_slot_budget": per_slot_budget,
         "elapsed_trading_days": elapsed,
         "day_in_cycle": day_in_cycle,
@@ -479,15 +527,19 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
         cmd_line = "今天不用买、也不用卖，继续空仓放余额宝观望。"
 
     macro_label = str(report.get("macro_label") or "消息平稳")
+    breadth = int(report.get("breadth_above_ma20", 0))
+    total_sec = len(rankings) or 11
+    invested = float(report.get("invested_total", 0.0))
+    rem_cash = float(report.get("remaining_cash", 0.0))
 
     lines: List[str] = [
         "【一句话结论】",
         cmd_line,
-        f"（上证 {sh_pct:+.2f}%｜{macro_label}｜距下次调仓剩 {days_next} 个交易日）",
+        f"（上证 {sh_pct:+.2f}%｜11赛道中有{breadth}个站稳20日线｜{macro_label}｜距调仓剩{days_next}天）",
         "",
     ]
 
-    # Section 1: Explicit SELL list (ONLY shown with action when truly selling TODAY with 0% fee!)
+    # Section 1: Explicit SELL list (ONLY shown with action when truly selling TODAY!)
     if sell_actions:
         lines.append("【今天要卖的基金（15:00前卖出）】")
         for s in sell_actions:
@@ -502,22 +554,20 @@ def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
         lines.append("【今天可买的新基金（15:00前买入）】")
         for b in buy_actions:
             bull_tag = f"｜{b['news_label']}" if float(b.get("news_score", 0.0)) >= 1.5 else ""
+            amt_s = int(round(float(b.get("suggested_amount", per_slot))))
             lines.append(
-                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{per_slot}）{bull_tag}"
+                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{amt_s}）{bull_tag}"
             )
             lines.append(
                 f"  走势：今 {b['pct_chg']:+.2f}%｜近5日 {b['ret5']:+.1f}%｜近20日 {b['ret20']:+.1f}%（站稳20日线且无利空）"
             )
             if b.get("news_headline") and float(b.get("news_score", 0.0)) > 0:
                 lines.append(f"  利好：{b['news_headline'][:38]}")
-        rem_slots = max(0, int(report.get("top_k", 2)) - len(hold_actions) - len(buy_actions))
-        if rem_slots > 0:
-            lines.append(f"• 其余资金（约 ¥{rem_slots * per_slot}）继续放余额宝。")
         lines.append("")
 
-    # Section 3: Current held funds (clearly stating HOLD / 7-day lock status without saying "sell")
+    # Section 3: Current held funds (exact invested amount, est P&L, 7-day fee countdown)
     if hold_actions:
-        lines.append("【手里已买的基金（今天不卖）】")
+        lines.append(f"【手里已买的基金（今天不卖｜已投¥{invested:.0f}，余额宝剩¥{rem_cash:.0f}）】")
         for h in hold_actions:
             amt_txt = f" ¥{h['held_amount']:.0f}" if float(h.get("held_amount", 0)) > 0 else ""
             lines.append(f"• {h['fund_short']} ({h['fund_code']}){amt_txt}｜今 {h['pct_chg']:+.2f}%")
