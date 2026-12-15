@@ -205,8 +205,8 @@ def analyze_sector_catalysts(
             rec["veto_buy"] = True
             rec["early_exit_warn"] = True
         elif sc <= -2.0:
-            rec["label"] = "消息偏空·警惕"
-            rec["veto_buy"] = False
+            rec["label"] = "消息偏空·不买"
+            rec["veto_buy"] = True
             rec["early_exit_warn"] = False
         elif sc >= 3.5:
             rec["label"] = "利好催化"

@@ -319,7 +319,9 @@ def evaluate_etf_rotation(
     held_items = [r for r in rankings if r["is_held"]]
     held_broken = [r for r in held_items if not r["live_above_ma20"]]
 
-    # Compute exact actionable SELL / HOLD / BUY lists (combining MA20 break + early bad-news exit + 7-day fee guard)
+    # Compute exact actionable SELL / LOCKED-HOLD / HOLD / BUY lists with ZERO contradiction:
+    # - A fund held < 7 calendar days is NEVER placed in `sell_actions` (unless catastrophic > -8% crash)
+    #   so we never contradict ourselves by saying "Sell today, actually wait 7 days".
     sell_actions: List[Dict[str, Any]] = []
     hold_actions: List[Dict[str, Any]] = []
     for r in held_items:
@@ -327,7 +329,10 @@ def evaluate_etf_rotation(
         need_exit_news = bool(r.get("news_exit_warn", False))
         need_exit_panic = (sh_pct <= -1.8) and (float(r.get("pct_chg", 0.0)) <= -2.0)
         need_exit_rotate = is_rebalance_day and (r["symbol"] not in target_syms)
-        if need_exit_ma or need_exit_news or need_exit_panic or need_exit_rotate:
+        wants_exit = need_exit_ma or need_exit_news or need_exit_panic or need_exit_rotate
+        can_sell_free = r["held_days"] >= 7
+
+        if wants_exit and can_sell_free:
             if need_exit_news:
                 reason = f"突发重大利空（{r['news_label']}），不等破20日线提前避险"
             elif need_exit_panic:
@@ -336,23 +341,33 @@ def evaluate_etf_rotation(
                 reason = "跌破20日生命线触发止损"
             else:
                 reason = "到调仓日且掉出最强前2名"
-            can_sell_free = r["held_days"] >= 7
             sell_actions.append(
                 {
                     **r,
                     "sell_reason": reason,
-                    "can_sell_free": can_sell_free,
-                    "fee_note": (
-                        f"已持满{r['held_days']}天，0赎回费，今天14:55前赎回"
-                        if can_sell_free
-                        else f"仅持满{r['held_days']}天，今天卖会扣1.5%罚金，建议满7天再免手续费赎回"
-                    ),
+                    "can_sell_free": True,
+                    "fee_note": f"已持满{r['held_days']}天（0赎回费），今天15:00前直接卖出",
+                }
+            )
+        elif wants_exit and (not can_sell_free):
+            left_days = max(1, 7 - int(r["held_days"]))
+            hold_actions.append(
+                {
+                    **r,
+                    "hold_status": f"暂时不动（走势略弱，但才持{r['held_days']}天，现在卖要扣1.5%罚金，等满7天/还差{left_days}天再看）",
+                    "weak_locked": True,
                 }
             )
         else:
-            hold_actions.append(r)
+            hold_actions.append(
+                {
+                    **r,
+                    "hold_status": "继续拿着（站稳20日线，状态安全）",
+                    "weak_locked": False,
+                }
+            )
 
-    # New funds to buy: fill open slots (up to top_k) from target_picks not already held
+    # New funds to buy: fill open slots (up to top_k) from clean, non-bearish target_picks not already held
     open_slots = max(0, int(top_k) - len(hold_actions))
     per_slot_budget = round(float(budget) / max(1, int(top_k)), 0)
     buy_actions: List[Dict[str, Any]] = []
@@ -400,112 +415,100 @@ def evaluate_etf_rotation(
 
 
 def format_etf_rotation_alert(report: Dict[str, Any]) -> tuple[str, str]:
-    """Build a crisp, mobile-friendly daily 14:35 afternoon fund briefing."""
+    """Build an unambiguous, zero-contradiction daily 14:35 afternoon fund briefing."""
     sell_actions = report.get("sell_actions") or []
     hold_actions = report.get("hold_actions") or []
     buy_actions = report.get("buy_actions") or []
     rankings = report.get("rankings") or []
-    eligible_picks = report.get("eligible_picks") or []
     days_next = int(report.get("days_until_next", 7))
     per_slot = int(round(float(report.get("per_slot_budget", 1000.0))))
     sh_pct = float(report.get("sh_pct", 0.0))
 
-    # Build crisp subject title
+    # Build 100% unambiguous subject title + top-line direct command
     if sell_actions and buy_actions:
-        title = f"【基金调仓】卖{sell_actions[0]['fund_short']} / 买{buy_actions[0]['fund_short']}"
+        title = f"【基金操作】卖{sell_actions[0]['fund_short']}，买{buy_actions[0]['fund_short']}"
+        cmd_line = (
+            f"今天 15:00 前：卖出 {sell_actions[0]['fund_short']}({sell_actions[0]['fund_code']})，"
+            f"买入 {buy_actions[0]['fund_short']}({buy_actions[0]['fund_code']})。"
+        )
     elif sell_actions:
-        title = f"【基金卖出】{sell_actions[0]['fund_short']}({sell_actions[0]['fund_code']})"
+        s_names = "、".join(f"{s['fund_short']}({s['fund_code']})" for s in sell_actions)
+        title = f"【今日卖基金】{s_names}"
+        cmd_line = f"今天 15:00 前：卖出 {s_names}（已满7天，0赎回费），今天不买新基金。"
     elif buy_actions:
-        names = "、".join(f"{b['fund_short']}({b['fund_code']})" for b in buy_actions[:2])
-        title = f"【今日可买基金】{names}"
+        b_names = "、".join(f"{b['fund_short']}({b['fund_code']})" for b in buy_actions[:2])
+        title = f"【今日买基金】{b_names}"
+        cmd_line = f"今天 15:00 前：不用卖旧基金；可新买 {b_names}。"
     elif hold_actions:
-        title = f"【每日基金汇报】持仓安全·继续拿住（剩{days_next}天调仓）"
+        title = f"【今日基金不动】继续持有（剩{days_next}天调仓）"
+        cmd_line = "今天不用买、也不用卖，原持仓继续拿着即可。"
     else:
-        title = "【每日基金汇报】今日空仓放余额宝"
+        title = "【今日基金不动】继续空仓放余额宝"
+        cmd_line = "今天不用买、也不用卖，继续空仓放余额宝观望。"
 
     macro_label = str(report.get("macro_label") or "消息平稳")
-    macro_top = str(report.get("macro_top") or "")
 
     lines: List[str] = [
-        "【大盘与消息面】",
-        f"今日上证 {sh_pct:+.2f}%｜{macro_label}｜距下次常规调仓剩 {days_next} 个交易日",
+        "【一句话结论】",
+        cmd_line,
+        f"（上证 {sh_pct:+.2f}%｜{macro_label}｜距下次调仓剩 {days_next} 个交易日）",
+        "",
     ]
-    if macro_top:
-        lines.append(f"宏观动态：{macro_top[:42]}")
-    lines.append("")
 
-    # Section 0.5: Current held funds overview (with exact 7-day free-redemption countdown)
-    if hold_actions:
-        lines.append("【当前持仓状态】")
-        for h in hold_actions:
-            amt_txt = f" ¥{h['held_amount']:.0f}" if float(h.get("held_amount", 0)) > 0 else ""
-            hdays = int(h.get("held_days", 0))
-            if hdays >= 7:
-                fee_txt = f"已持满{hdays}天(0赎回费)"
-            else:
-                left = max(1, 7 - hdays)
-                fee_txt = f"已持{hdays}天(还差{left}天免赎回费)"
-            lines.append(
-                f"• {h['fund_short']} ({h['fund_code']}){amt_txt}｜今 {h['pct_chg']:+.2f}%｜{fee_txt}｜站稳20日线安全"
-            )
-        lines.append("")
-
-    # Section 1: Sell instructions
-    lines.append("【今日要卖的基金】")
+    # Section 1: Explicit SELL list (ONLY shown with action when truly selling TODAY with 0% fee!)
     if sell_actions:
+        lines.append("【今天要卖的基金（15:00前卖出）】")
         for s in sell_actions:
-            lines.append(
-                f"• {s['fund_short']} ({s['fund_code']})：{s['sell_reason']}"
-            )
+            lines.append(f"• {s['fund_short']} ({s['fund_code']})：{s['sell_reason']}")
             if s.get("news_headline"):
                 lines.append(f"  消息：{s['news_headline'][:38]}")
-            lines.append(f"  处理：{s['fee_note']}")
-    else:
-        lines.append("无需要卖出的基金。")
-    lines.append("")
+            lines.append(f"  费用：{s['fee_note']}")
+        lines.append("")
 
-    # Section 2: Buy instructions
-    lines.append("【今日可买的新基金】")
+    # Section 2: Explicit BUY list (ONLY clean, non-bearish funds that pass ALL checks!)
     if buy_actions:
+        lines.append("【今天可买的新基金（15:00前买入）】")
         for b in buy_actions:
-            news_tag = f"｜{b['news_label']}" if b.get("news_label") and b["news_label"] != "消息平稳" else ""
+            bull_tag = f"｜{b['news_label']}" if float(b.get("news_score", 0.0)) >= 1.5 else ""
             lines.append(
-                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{per_slot}）{news_tag}"
+                f"• {b['fund_short']} ({b['fund_code']})｜建议买 1 份（约 ¥{per_slot}）{bull_tag}"
             )
             lines.append(
-                f"  理由：今 {b['pct_chg']:+.2f}%，5日 {b['ret5']:+.1f}%，20日 {b['ret20']:+.1f}%，稳站20日线"
+                f"  走势：今 {b['pct_chg']:+.2f}%｜近5日 {b['ret5']:+.1f}%｜近20日 {b['ret20']:+.1f}%（站稳20日线且无利空）"
             )
             if b.get("news_headline") and float(b.get("news_score", 0.0)) > 0:
                 lines.append(f"  利好：{b['news_headline'][:38]}")
         rem_slots = max(0, int(report.get("top_k", 2)) - len(hold_actions) - len(buy_actions))
         if rem_slots > 0:
-            lines.append(f"• 剩余 {rem_slots} 份资金（约 ¥{rem_slots * per_slot}）继续放余额宝等待下一个强赛道。")
-    elif hold_actions:
-        held_str = "、".join(f"{h['fund_short']}({h['fund_code']})" for h in hold_actions)
-        lines.append(f"当前已满仓持有：{held_str}，今日无需新买。")
-    else:
-        lines.append("今日 11 个赛道均未完全达标，继续空仓放余额宝，不硬买。")
-    lines.append("")
+            lines.append(f"• 其余资金（约 ¥{rem_slots * per_slot}）继续放余额宝。")
+        lines.append("")
 
-    # Section 3: Top 5 real-time sector overview (clean 1 fund per line)
+    # Section 3: Current held funds (clearly stating HOLD / 7-day lock status without saying "sell")
+    if hold_actions:
+        lines.append("【手里已买的基金（今天不卖）】")
+        for h in hold_actions:
+            amt_txt = f" ¥{h['held_amount']:.0f}" if float(h.get("held_amount", 0)) > 0 else ""
+            lines.append(f"• {h['fund_short']} ({h['fund_code']}){amt_txt}｜今 {h['pct_chg']:+.2f}%")
+            lines.append(f"  状态：{h.get('hold_status') or '继续拿着（状态安全）'}")
+        lines.append("")
+
+    # Section 4: Top 5 real-time sector overview (clean 1 fund per line)
     lines.append("【热门赛道前 5 实时状态】")
     for r in rankings[:5]:
         lines.append(
             f"{r['rank']}. {r['fund_short']} ({r['fund_code']})　今{r['pct_chg']:+.2f}%｜5日{r['ret5']:+.1f}%　{r['status']}"
         )
 
-    # Mention filtered-out traps or bearish-news vetoes
     traps = [r for r in rankings if r["status"] in ("高位回调·防接盘", "涨太高·防追高", "利空消息·回避")]
     if traps:
         trap_str = "、".join(f"{t['fund_short']}({t['status'].split('·')[0]})" for t in traps[:3])
-        lines.append(f"已自动避坑：{trap_str}")
+        lines.append(f"已自动跳过：{trap_str}")
 
     lines.extend(
         [
             "",
             "【操作提醒】",
-            "需要买/卖请在今天 15:00 前于支付宝或天天基金下单。",
-            "C类0申购费，买入后务必持满7天再卖（0赎回费）。",
+            "只在支付宝/天天基金 15:00 前操作；买入 C 类务必持满7天再卖（0赎回费）。",
         ]
     )
 
