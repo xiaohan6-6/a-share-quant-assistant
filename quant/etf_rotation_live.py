@@ -294,7 +294,16 @@ def evaluate_etf_rotation(
             sub_entry = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
             if len(sub_entry) > 0:
                 entry_px = float(sub_entry.iloc[0])
-        est_pnl_pct = round(((live_px / entry_px) - 1.0) * 100.0, 2) if (held_rec and entry_px > 0) else 0.0
+        est_pnl_pct = (
+            round(((live_px / entry_px) - 1.0) * 94.5, 2)
+            if (held_rec and entry_px > 0)
+            else 0.0
+        )
+        # Recent 10-day close lookup so Track-2 AI simulator can auto-calibrate 14:30 provisional buys to exact 15:00 closes
+        entry_close_map = {
+            d.strftime("%Y-%m-%d"): round(float(v), 4)
+            for d, v in c_hist.tail(12).items()
+        }
         peak_since_buy = entry_px
         if held_rec and buy_date_str:
             sub_since = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
@@ -340,6 +349,7 @@ def evaluate_etf_rotation(
                 "buy_date": buy_date_str,
                 "held_amount": held_rec["amount"] if held_rec else 0.0,
                 "entry_etf_price": round(entry_px, 3),
+                "entry_close_map": entry_close_map,
                 "est_pnl_pct": est_pnl_pct,
                 "max_gain_pct": max_gain_pct,
                 "pullback_from_peak_pct": pullback_from_peak_pct,

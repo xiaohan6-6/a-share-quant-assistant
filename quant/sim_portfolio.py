@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional
 PER_FUND_BUY_AMOUNT = 1000.0
 ANNUAL_C_SERVICE_FEE = 0.0025
 SHORT_HOLD_PENALTY_RATE = 0.015
+# Statutory ETF feeder fund exposure: 90%-95% target ETF + ~5.5% cash reserve for redemptions
+FEEDER_EXPOSURE_RATIO = 0.945
 
 
 def build_initial_sim_ledger() -> Dict[str, Any]:
@@ -122,6 +124,14 @@ def save_sim_ledger(ledger: Dict[str, Any], path: Path) -> None:
     path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _feeder_return_ratio(cur_etf_px: float, entry_etf_px: float) -> float:
+    """Convert underlying 100%-equity ETF price move into realistic ~94.5%-equity feeder NAV ratio."""
+    if entry_etf_px <= 0:
+        return 1.0
+    raw_ret = (cur_etf_px / entry_etf_px) - 1.0
+    return max(0.01, 1.0 + raw_ret * FEEDER_EXPOSURE_RATIO)
+
+
 def _parse_date(date_str: str, fallback: datetime) -> datetime:
     try:
         return datetime.strptime(date_str[:10], "%Y-%m-%d")
@@ -156,12 +166,20 @@ def step_ai_sim_portfolio(
 
     today_actions: List[str] = []
 
-    # 1. Accrue daily C-class service fee & update peak prices on existing simulated holdings
+    # 1. Auto-calibrate yesterday's 14:30 provisional entry_price to actual 15:00 official close,
+    #    accrue daily C-class service fee, and update peak prices on existing simulated holdings.
     for h in state["holdings"]:
         sym = h["symbol"]
         r = rank_by_sym.get(sym)
         if not r:
             continue
+        if h.get("provisional_entry") and str(h.get("buy_date")) < today_str:
+            exact_entry = float((r.get("entry_close_map") or {}).get(h["buy_date"], 0.0))
+            if exact_entry > 0:
+                h["entry_price"] = round(exact_entry, 4)
+                h["peak_price"] = max(float(h.get("peak_price", exact_entry)), exact_entry)
+            h["provisional_entry"] = False
+
         px = float(r["live_price"])
         if px > float(h.get("peak_price", 0.0)):
             h["peak_price"] = round(px, 4)
@@ -171,8 +189,9 @@ def step_ai_sim_portfolio(
             cal_gap = max(0, (cur_dt.date() - last_fee_dt.date()).days)
             if cal_gap > 0:
                 fee_ratio = ANNUAL_C_SERVICE_FEE * cal_gap / 365.0
-                fee_rmb = h["units"] * px * fee_ratio
-                h["units"] = round(h["units"] * (1.0 - fee_ratio), 6)
+                cur_val = float(h["cost_basis"]) * _feeder_return_ratio(px, float(h["entry_price"])) * float(h.get("fee_factor", 1.0))
+                fee_rmb = cur_val * fee_ratio
+                h["fee_factor"] = round(float(h.get("fee_factor", 1.0)) * (1.0 - fee_ratio), 6)
                 state["total_fees_paid"] = round(float(state.get("total_fees_paid", 0.0)) + fee_rmb, 4)
                 h["last_fee_date"] = today_str
 
@@ -192,9 +211,12 @@ def step_ai_sim_portfolio(
             news_sc = float(r.get("news_score", 0.0))
             entry_px = float(h["entry_price"])
             peak_px = max(entry_px, float(h.get("peak_price", entry_px)), px)
-            pnl_pct = ((px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-            max_gain_pct = ((peak_px / entry_px) - 1.0) * 100.0 if entry_px > 0 else 0.0
-            pb_peak_pct = ((px / peak_px) - 1.0) * 100.0 if peak_px > 0 else 0.0
+            fee_fac = float(h.get("fee_factor", 1.0))
+            nav_ratio = _feeder_return_ratio(px, entry_px) * fee_fac
+            peak_ratio = _feeder_return_ratio(peak_px, entry_px) * fee_fac
+            pnl_pct = (nav_ratio - 1.0) * 100.0
+            max_gain_pct = (peak_ratio - 1.0) * 100.0
+            pb_peak_pct = ((nav_ratio / peak_ratio) - 1.0) * 100.0 if peak_ratio > 0 else 0.0
 
             bdt = _parse_date(str(h["buy_date"]), cur_dt)
             held_days = max(0, (cur_dt.date() - bdt.date()).days)
@@ -234,7 +256,7 @@ def step_ai_sim_portfolio(
                     full_sell_reason = f"未满7天深破20日线({bias20_pct:.1f}%)硬止损(扣1.5%费)"
 
             if full_sell_reason:
-                gross = h["units"] * px
+                gross = float(h["cost_basis"]) * nav_ratio
                 fee = 0.0 if can_sell_free else round(gross * SHORT_HOLD_PENALTY_RATE, 2)
                 net = gross - fee
                 pnl_rmb = net - float(h["cost_basis"])
@@ -263,11 +285,9 @@ def step_ai_sim_portfolio(
                 )
             elif can_sell_free and (pnl_pct >= 15.0) and (not bool(h.get("partial_tp_done", False))):
                 # Partial profit-taking: sell 50% to lock gains!
-                sell_units = h["units"] * 0.5
                 sell_cost = float(h["cost_basis"]) * 0.5
-                net = sell_units * px
+                net = sell_cost * nav_ratio
                 pnl_rmb = net - sell_cost
-                h["units"] = round(h["units"] - sell_units, 6)
                 h["cost_basis"] = round(float(h["cost_basis"]) - sell_cost, 2)
                 h["partial_tp_done"] = True
                 state["cash"] = round(float(state["cash"]) + net, 2)
@@ -319,8 +339,9 @@ def step_ai_sim_portfolio(
                     "buy_date": today_str,
                     "entry_price": round(px, 4),
                     "peak_price": round(px, 4),
-                    "units": round(PER_FUND_BUY_AMOUNT / px, 6),
                     "cost_basis": PER_FUND_BUY_AMOUNT,
+                    "fee_factor": 1.0,
+                    "provisional_entry": True,
                     "partial_tp_done": False,
                     "last_fee_date": today_str,
                 }
@@ -358,8 +379,9 @@ def step_ai_sim_portfolio(
     for h in state["holdings"]:
         r = rank_by_sym.get(h["symbol"])
         px = float(r["live_price"]) if r else float(h["entry_price"])
-        val = float(h["units"]) * px
         cost = float(h["cost_basis"])
+        fee_fac = float(h.get("fee_factor", 1.0))
+        val = cost * _feeder_return_ratio(px, float(h["entry_price"])) * fee_fac
         pnl_rmb = val - cost
         pnl_pct = (pnl_rmb / cost * 100.0) if cost > 0 else 0.0
         market_val += val
