@@ -32,6 +32,15 @@ PC_HEARTBEAT_TTL_SECONDS = 360  # 6 minutes
 
 
 def load_cloud_config() -> dict:
+    raw_secret = os.environ.get("PORTFOLIO_JSON", "").strip()
+    if raw_secret:
+        try:
+            return json.loads(raw_secret)
+        except Exception:
+            pass
+    local_priv = Path(__file__).resolve().parent / "data" / "local_portfolio.json"
+    if local_priv.exists():
+        return json.loads(local_priv.read_text(encoding="utf-8"))
     cfg_path = Path(__file__).resolve().parent / "cloud_portfolio.json"
     if cfg_path.exists():
         return json.loads(cfg_path.read_text(encoding="utf-8"))

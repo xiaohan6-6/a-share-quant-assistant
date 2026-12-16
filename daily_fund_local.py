@@ -102,7 +102,8 @@ def _run_once() -> None:
         STATE_FILE.write_text(today_str, encoding="utf-8")
         return
 
-    cfg_path = BASE_DIR / "cloud_portfolio.json"
+    local_priv = DATA_DIR / "local_portfolio.json"
+    cfg_path = local_priv if local_priv.exists() else (BASE_DIR / "cloud_portfolio.json")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
 
     rep = evaluate_etf_rotation(

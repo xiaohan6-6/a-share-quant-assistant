@@ -50,6 +50,7 @@ jobs:
           QQ_AUTH_CODE: ${{ secrets.QQ_AUTH_CODE }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          PORTFOLIO_JSON: ${{ secrets.PORTFOLIO_JSON }}
           LAST_FUND_PUSH_DATE: ${{ vars.LAST_FUND_PUSH_DATE }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
