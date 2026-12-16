@@ -1,10 +1,11 @@
-"""Zero-idle-memory Windows Task Scheduler runner for the daily 14:32 fund briefing.
+"""Zero-idle-memory Windows Task Scheduler runner for the daily 14:30 fund briefing.
 
-Invoked once per weekday at 14:32 BJ by Task Scheduler (`AShareDailyFund1432`).
-- Runs for ~8 seconds and exits immediately (0 MB RAM outside 14:32).
+Invoked on weekdays at 14:30 (with 14:35 backup) by Task Scheduler (`AShareDailyFund1430`).
+- Runs in ~2-4 seconds (parallel fetch + smart cache) and exits immediately.
+- Full try/except error logging + 1 automatic retry on transient network failure.
 - Auto-skips weekends and Chinese public holidays (detected via SSE quote date).
 - Auto-deduplicates with GitHub Actions via `LAST_FUND_PUSH_DATE` so you ALWAYS get
-  exactly ONE crisp report per trading day, even if GitHub cron delays or drops.
+  exactly ONE crisp report per trading day.
 """
 
 from datetime import datetime
@@ -13,6 +14,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+import traceback
 
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
@@ -47,7 +50,7 @@ def _github_already_pushed_today(today_str: str) -> bool:
             ],
             capture_output=True,
             text=True,
-            timeout=6,
+            timeout=5,
         )
         if r.returncode == 0 and r.stdout.strip() == today_str:
             return True
@@ -74,15 +77,18 @@ def _mark_pushed_today(today_str: str) -> None:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=8,
+                timeout=6,
             )
         except Exception:
             pass
 
 
-def main() -> None:
+def _run_once() -> None:
+    t0 = time.time()
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
+    log(f"Triggered daily_fund_local (today={today_str})")
+
     if now.weekday() >= 5:
         log("Weekend skipped.")
         return
@@ -121,8 +127,20 @@ def main() -> None:
     store = MonitorStore()
     settings = store.get_settings()
     res = dispatch_notification(rep["title"], rep["content"], settings)
-    _mark_pushed_today(today_str)
-    log(f"Pushed daily 14:32 fund report: {rep['title']} -> {res['summary']}")
+    if res.get("sent_ok"):
+        _mark_pushed_today(today_str)
+    log(f"Pushed in {time.time() - t0:.1f}s: {rep['title']} -> {res['summary']}")
+
+
+def main() -> None:
+    for attempt in (1, 2):
+        try:
+            _run_once()
+            return
+        except Exception as exc:
+            log(f"Attempt {attempt} failed: {exc}\n{traceback.format_exc()}")
+            if attempt == 1:
+                time.sleep(3)
 
 
 if __name__ == "__main__":

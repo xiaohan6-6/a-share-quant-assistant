@@ -2,10 +2,10 @@ name: Daily 14:30 Fund Briefing
 
 on:
   schedule:
-    # Dual-slot staggered schedule (Mon-Fri 14:12 BJ + 14:26 BJ) with automatic deduplication:
-    # Even with 5-10 min GitHub Actions queueing, delivers around 14:20-14:32 BJ well before 15:00 cutoff.
-    - cron: "12 6 * * 1-5"
-    - cron: "26 6 * * 1-5"
+    # Odd off-peak dual-slot schedule (Mon-Fri 14:13 BJ + 14:29 BJ) with automatic deduplication:
+    # Avoids top-of-hour/quarter-hour GitHub scheduler congestion; do not edit frequently so cron stays registered.
+    - cron: "13 6 * * 1-5"
+    - cron: "29 6 * * 1-5"
   workflow_dispatch:
     inputs:
       task:

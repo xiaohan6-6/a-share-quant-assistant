@@ -15,6 +15,7 @@ Verified Rules (2023-2026 real data, +106.0% / CAGR +20.1% / MaxDD -20.4% / 4 al
   triggers an immediate sell alert (with 7-day fee-free check).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import math
 from typing import Any, Dict, List, Optional
@@ -137,23 +138,50 @@ def evaluate_etf_rotation(
 
     start_dt = (cur_dt - pd.Timedelta(days=180)).strftime("%Y-%m-%d")
     svc = MarketDataService()
-    data, sources = svc.get_universe_history(
-        syms, start_date=start_dt, source=source, refresh=refresh
-    )
-    live_quotes = (
-        fetch_realtime_quotes(syms, include_indices=True) if source != "demo" else {}
-    )
-    news_report = (
-        analyze_sector_catalysts(syms, headlines_override=headlines_override)
-        if (use_news and (source != "demo" or headlines_override is not None))
-        else {
-            "headline_count": 0,
-            "macro_score": 0.0,
-            "macro_label": "消息平稳",
-            "macro_top": "",
-            "sectors": {},
-        }
-    )
+
+    def _fetch_one(sym: str):
+        # Smart cache: if local SQLite already has bars within the last 3 calendar days,
+        # avoid slow 45s sequential Eastmoney K-line re-downloads (we ALWAYS splice live quotes!).
+        if source != "demo":
+            df_cached, src_cached = svc.get_history(sym, start_date=start_dt, source=source, refresh=False)
+            if not df_cached.empty:
+                gap_days = (cur_dt.date() - df_cached.index[-1].date()).days
+                if (not refresh) or gap_days <= 3:
+                    return sym, df_cached, src_cached
+        df_fresh, src_fresh = svc.get_history(sym, start_date=start_dt, source=source, refresh=refresh)
+        return sym, df_fresh, src_fresh
+
+    data: Dict[str, pd.DataFrame] = {}
+    sources: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        hist_futs = [pool.submit(_fetch_one, s) for s in syms]
+        quote_fut = (
+            pool.submit(fetch_realtime_quotes, syms, True)
+            if source != "demo"
+            else None
+        )
+        news_fut = (
+            pool.submit(analyze_sector_catalysts, syms, headlines_override)
+            if (use_news and (source != "demo" or headlines_override is not None))
+            else None
+        )
+        for fut in hist_futs:
+            sym_k, df_v, src_v = fut.result()
+            if not df_v.empty:
+                data[sym_k] = df_v
+                sources[sym_k] = src_v
+        live_quotes = quote_fut.result() if quote_fut is not None else {}
+        news_report = (
+            news_fut.result()
+            if news_fut is not None
+            else {
+                "headline_count": 0,
+                "macro_score": 0.0,
+                "macro_label": "消息平稳",
+                "macro_top": "",
+                "sectors": {},
+            }
+        )
 
     sh_quote = live_quotes.get("sh000001") or {}
     sh_pct = float(sh_quote.get("pct_chg") or 0.0)
