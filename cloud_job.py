@@ -24,10 +24,12 @@ from quant.monitor import IntradayMonitorService
 from quant.notifier import MonitorStore, dispatch_notification
 from quant.paper_trade import PaperTradingAccount
 from quant.screener import scan_market_opportunities
+from quant.sim_portfolio import load_sim_ledger, save_sim_ledger, step_ai_sim_portfolio
 
 BJ_TZ = timezone(timedelta(hours=8))
 STATE_FILE = Path(__file__).resolve().parent / ".cloud_state" / "cooldowns.json"
 FUND_PUSH_DATE_FILE = Path(__file__).resolve().parent / ".cloud_state" / "last_fund_push.txt"
+SIM_LEDGER_FILE = Path(__file__).resolve().parent / ".cloud_state" / "ai_sim_ledger.json"
 PC_HEARTBEAT_TTL_SECONDS = 360  # 6 minutes
 
 
@@ -175,17 +177,24 @@ def _run_fund_briefing(
         print(f"=== MARKET HOLIDAY SKIPPED (today={today_str}, latest SSE quote={sh_qdate}) ===")
         return
 
-    print("=== DAILY 14:35 FUND BRIEFING (11-SECTOR ANTI-TRAP) ===")
+    # Track 2: Independent AI simulated fund portfolio (¥1,000 per recommended fund, 0% idle cash yield)
+    sim_ledger = load_sim_ledger(path=SIM_LEDGER_FILE, raw_json=os.environ.get("AI_SIM_LEDGER", ""))
+    sim_res = step_ai_sim_portfolio(sim_ledger, rep, commit_trades=not dry_run, now=now_bj)
+    final_content = rep["content"] + "\n" + sim_res["summary_block"]
+
+    print("=== DAILY 14:30 FUND BRIEFING (11-SECTOR + AI SIM TRACK) ===")
     print(
         f"Time={rep['checked_at']} BJ | Cycle={rep['day_in_cycle']}/{rep['rebalance_days']} | "
-        f"Sell={len(rep['sell_actions'])} | Buy={len(rep['buy_actions'])}"
+        f"Sell={len(rep['sell_actions'])} | Buy={len(rep['buy_actions'])} | "
+        f"AI_Sim={sim_res['total_pnl_pct']:+.2f}%"
     )
     print(rep["title"])
-    print(rep["content"])
+    print(final_content)
     if not dry_run:
-        res = dispatch_notification(rep["title"], rep["content"], settings)
+        res = dispatch_notification(rep["title"], final_content, settings)
         FUND_PUSH_DATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         FUND_PUSH_DATE_FILE.write_text(today_str, encoding="utf-8")
+        save_sim_ledger(sim_res["ledger"], SIM_LEDGER_FILE)
         print("PUSH:", res)
     else:
         print("PUSH: DRY-RUN (would push daily fund report)")

@@ -51,6 +51,7 @@ jobs:
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           PORTFOLIO_JSON: ${{ secrets.PORTFOLIO_JSON }}
+          AI_SIM_LEDGER: ${{ vars.AI_SIM_LEDGER }}
           LAST_FUND_PUSH_DATE: ${{ vars.LAST_FUND_PUSH_DATE }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then

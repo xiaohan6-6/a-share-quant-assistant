@@ -433,6 +433,28 @@ class TestBacktestEngineAndStrategies(unittest.TestCase):
             )
             self.assertEqual(len(snap["pushed_now"]), 0)
 
+    def test_ai_sim_portfolio_ledger_rules(self):
+        from datetime import datetime
+        from quant.sim_portfolio import build_initial_sim_ledger, step_ai_sim_portfolio
+
+        ledger = build_initial_sim_ledger()
+        fake_report = {
+            "date": "2026-12-16",
+            "sh_pct": 0.2,
+            "is_rebalance_day": False,
+            "rankings": [
+                {"rank": 1, "symbol": "159928", "fund_code": "012857", "fund_short": "大消费联接C", "live_price": 0.73, "pct_chg": -1.8, "bias20_pct": 1.8, "news_score": 0.0, "news_exit_warn": False, "live_above_ma20": True, "eligible": True},
+                {"rank": 2, "symbol": "512400", "fund_code": "004433", "fund_short": "有色金属联接C", "live_price": 1.33, "pct_chg": 0.5, "bias20_pct": 1.9, "news_score": 0.0, "news_exit_warn": False, "live_above_ma20": True, "eligible": True},
+                {"rank": 3, "symbol": "515880", "fund_code": "007818", "fund_short": "AI通信联接C", "live_price": 0.421, "pct_chg": 2.9, "bias20_pct": 3.1, "news_score": 0.0, "news_exit_warn": False, "live_above_ma20": True, "eligible": True},
+            ],
+        }
+        res = step_ai_sim_portfolio(ledger, fake_report, commit_trades=True, now=datetime(2026, 12, 16, 14, 30))
+        self.assertEqual(len(res["holdings_view"]), 3)
+        self.assertAlmostEqual(res["total_injected"], 3000.0, places=2)
+        self.assertAlmostEqual(res["cash"], 0.0, places=2)
+        self.assertIn("有色金属联接C", res["summary_block"])
+        self.assertIn("AI 模拟盘对照", res["summary_block"])
+
 
 if __name__ == "__main__":
     unittest.main()
