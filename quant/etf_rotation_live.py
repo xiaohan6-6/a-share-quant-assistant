@@ -30,6 +30,7 @@ from quant.data.universe import (
     normalize_symbol,
 )
 from quant.indicators import atr, momentum_score_r2, sma
+from quant.fund_nav import fetch_latest_official_navs, fetch_nav_histories_parallel
 from quant.realtime import fetch_realtime_quotes
 from quant.sector_catalysts import analyze_sector_catalysts
 
@@ -106,6 +107,8 @@ def _parse_held_positions(
             "held_days": held_days,
             "amount": float(h.get("amount") or 0.0),
             "entry_etf_price": float(h.get("entry_etf_price") or 0.0),
+            "entry_nav": float(h.get("entry_nav") or 0.0),
+            "shares": float(h.get("shares") or 0.0),
         }
     return out
 
@@ -151,13 +154,34 @@ def evaluate_etf_rotation(
         df_fresh, src_fresh = svc.get_history(sym, start_date=start_dt, source=source, refresh=refresh)
         return sym, df_fresh, src_fresh
 
+    all_fund_codes = [
+        (FUND_FEEDER_MAP.get(s) or {}).get("fund_code", "")
+        for s in syms
+        if (FUND_FEEDER_MAP.get(s) or {}).get("fund_code", "")
+    ]
+    held_fund_codes = [
+        (FUND_FEEDER_MAP.get(s) or {}).get("fund_code", "")
+        for s in held_info_map
+        if (FUND_FEEDER_MAP.get(s) or {}).get("fund_code", "")
+    ]
+
     data: Dict[str, pd.DataFrame] = {}
     sources: Dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         hist_futs = [pool.submit(_fetch_one, s) for s in syms]
         quote_fut = (
             pool.submit(fetch_realtime_quotes, syms, True)
             if source != "demo"
+            else None
+        )
+        nav_latest_fut = (
+            pool.submit(fetch_latest_official_navs, all_fund_codes)
+            if source != "demo"
+            else None
+        )
+        nav_hist_fut = (
+            pool.submit(fetch_nav_histories_parallel, held_fund_codes, 15)
+            if (source != "demo" and held_fund_codes)
             else None
         )
         news_fut = (
@@ -171,6 +195,8 @@ def evaluate_etf_rotation(
                 data[sym_k] = df_v
                 sources[sym_k] = src_v
         live_quotes = quote_fut.result() if quote_fut is not None else {}
+        official_navs = nav_latest_fut.result() if nav_latest_fut is not None else {}
+        official_nav_hists = nav_hist_fut.result() if nav_hist_fut is not None else {}
         news_report = (
             news_fut.result()
             if news_fut is not None
@@ -284,22 +310,53 @@ def evaluate_etf_rotation(
             status = "趋势偏弱·观望"
 
         feeder = FUND_FEEDER_MAP.get(sym) or {}
+        f_code = feeder.get("fund_code", sym)
         held_rec = held_info_map.get(sym)
 
-        # Compute estimated cumulative P&L and peak pullback since buy_date for held funds
+        # Official 4-decimal NAV hybrid valuation:
+        # - Yesterday & all prior days locked 100% to official published mutual fund NAV (0 drift vs Alipay/Tonghuashun!).
+        # - Today's unclosed intraday move layered on top of yesterday's official NAV (`official_nav * (1 + pct_chg*0.95%)`).
+        nav_info = official_navs.get(f_code) or {}
+        off_nav = float(nav_info.get("nav") or 0.0)
+        off_nav_date = str(nav_info.get("nav_date") or "")
+        if off_nav > 0:
+            if off_nav_date >= today_str:
+                live_est_nav = off_nav
+            else:
+                live_est_nav = round(off_nav * (1.0 + (pct_chg / 100.0) * 0.95), 4)
+        else:
+            live_est_nav = 0.0
+
         entry_px = float(held_rec.get("entry_etf_price", 0.0)) if held_rec else 0.0
+        entry_nav = float(held_rec.get("entry_nav", 0.0)) if held_rec else 0.0
+        held_shares = float(held_rec.get("shares", 0.0)) if held_rec else 0.0
         buy_date_str = str(held_rec.get("buy_date", "")) if held_rec else ""
+        if held_rec and entry_nav <= 0 and buy_date_str:
+            f_hist = official_nav_hists.get(f_code) or {}
+            if buy_date_str in f_hist:
+                entry_nav = float(f_hist[buy_date_str])
+            elif off_nav > 0 and off_nav_date == buy_date_str:
+                entry_nav = off_nav
+
         if held_rec and entry_px <= 0 and buy_date_str:
-            # Infer entry close from history if not explicitly recorded
             sub_entry = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
             if len(sub_entry) > 0:
                 entry_px = float(sub_entry.iloc[0])
-        est_pnl_pct = (
-            round(((live_px / entry_px) - 1.0) * 94.5, 2)
-            if (held_rec and entry_px > 0)
-            else 0.0
-        )
-        # Recent 10-day close lookup so Track-2 AI simulator can auto-calibrate 14:30 provisional buys to exact 15:00 closes
+
+        if held_rec and entry_nav > 0 and live_est_nav > 0:
+            if held_shares <= 0 and float(held_rec.get("amount", 0.0)) > 0:
+                held_shares = round(float(held_rec["amount"]) / entry_nav, 2)
+            est_pnl_pct = round(((live_est_nav / entry_nav) - 1.0) * 100.0, 2)
+            est_pnl_rmb = round(held_shares * (live_est_nav - entry_nav), 2)
+        else:
+            est_pnl_pct = (
+                round(((live_px / entry_px) - 1.0) * 94.5, 2)
+                if (held_rec and entry_px > 0)
+                else 0.0
+            )
+            est_pnl_rmb = round(float(held_rec.get("amount", 0.0)) * est_pnl_pct / 100.0, 2) if held_rec else 0.0
+
+        # Recent 10-day close lookup for fallback
         entry_close_map = {
             d.strftime("%Y-%m-%d"): round(float(v), 4)
             for d, v in c_hist.tail(12).items()
@@ -309,10 +366,11 @@ def evaluate_etf_rotation(
             sub_since = c_eval[c_eval.index >= pd.Timestamp(buy_date_str)]
             if len(sub_since) > 0:
                 peak_since_buy = max(entry_px, float(sub_since.max()), live_px)
-        max_gain_pct = round(((peak_since_buy / entry_px) - 1.0) * 100.0, 2) if (held_rec and entry_px > 0) else 0.0
-        pullback_from_peak_pct = (
-            round(((live_px / peak_since_buy) - 1.0) * 100.0, 2) if (held_rec and peak_since_buy > 0) else 0.0
+        max_gain_pct = max(
+            est_pnl_pct,
+            round(((peak_since_buy / entry_px) - 1.0) * 94.5, 2) if (held_rec and entry_px > 0) else 0.0,
         )
+        pullback_from_peak_pct = round(est_pnl_pct - max_gain_pct, 2) if held_rec else 0.0
 
         rankings.append(
             {
@@ -349,8 +407,14 @@ def evaluate_etf_rotation(
                 "buy_date": buy_date_str,
                 "held_amount": held_rec["amount"] if held_rec else 0.0,
                 "entry_etf_price": round(entry_px, 3),
+                "entry_nav": round(entry_nav, 4),
+                "held_shares": round(held_shares, 2),
+                "official_nav": off_nav,
+                "official_nav_date": off_nav_date,
+                "live_est_nav": live_est_nav,
                 "entry_close_map": entry_close_map,
                 "est_pnl_pct": est_pnl_pct,
+                "est_pnl_rmb": est_pnl_rmb,
                 "max_gain_pct": max_gain_pct,
                 "pullback_from_peak_pct": pullback_from_peak_pct,
                 "status": status,
@@ -472,7 +536,7 @@ def evaluate_etf_rotation(
             hold_actions.append(
                 {
                     **r,
-                    "hold_status": f"继续拿着（稳站20日线+{bias20_pct:.1f}%，估盈亏{est_pnl:+.1f}%｜{fee_hint}{tp_hint}）",
+                    "hold_status": f"继续拿着（稳站20日线+{bias20_pct:.1f}%，累计盈亏{r.get('est_pnl_rmb', 0.0):+.2f}元/{est_pnl:+.2f}%｜{fee_hint}{tp_hint}）",
                     "weak_locked": False,
                 }
             )
